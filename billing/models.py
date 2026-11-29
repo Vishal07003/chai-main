@@ -1,4 +1,5 @@
 from django.db import models
+from chaiflow_backend.hindi import HindiAutoFillMixin
 from django.contrib.auth.models import User
 from decimal import Decimal
 from django.utils import timezone
@@ -61,16 +62,20 @@ class CompanyProductPrice(models.Model):
         return f"{self.company.name} - {self.product.name} @ ₹{self.custom_price} (min {self.min_quantity})"
 
 
-class Customer(models.Model):
+class Customer(HindiAutoFillMixin, models.Model):
     """
     Centralized Customer entity for Chai Flow:
     - Name, Mobile number (+91), Delivery address
     - Preserves link to historical Company if migrated
     - Individual billing cycle day (1-31) for monthly billing
     """
+    HINDI_FIELDS = {'name': ('name_hi', 'name'), 'address': ('address_hi', 'address')}
+
     name = models.CharField(max_length=200, db_index=True)
+    name_hi = models.CharField(max_length=500, blank=True, default='', help_text='Hindi, auto-filled on save; can be edited.')
     phone = models.CharField(max_length=15, blank=True, default='', db_index=True)
     address = models.TextField(blank=True, default='')
+    address_hi = models.CharField(max_length=500, blank=True, default='', help_text='Hindi, auto-filled on save; can be edited.')
     billing_cycle_day = models.PositiveSmallIntegerField(
         default=1,
         help_text="Day of month (1-31) when customer monthly billing cycle starts"

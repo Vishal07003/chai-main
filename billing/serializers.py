@@ -71,6 +71,14 @@ class CustomerProductPriceSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at']
 
 
+class CustomerDirectorySerializer(serializers.ModelSerializer):
+    """Contact details only (no balances or prices): what a delivery partner needs to place an order."""
+    class Meta:
+        model = Customer
+        fields = ['id', 'name', 'name_hi', 'phone', 'address', 'address_hi']
+        read_only_fields = fields
+
+
 class CustomerSerializer(serializers.ModelSerializer):
     phone = serializers.CharField(required=False, allow_blank=True, default='')
     address = serializers.CharField(required=False, allow_blank=True, default='')
@@ -85,7 +93,7 @@ class CustomerSerializer(serializers.ModelSerializer):
     class Meta:
         model = Customer
         fields = [
-            'id', 'name', 'phone', 'address', 'billing_cycle_day', 'created_at',
+            'id', 'name', 'name_hi', 'phone', 'address', 'address_hi', 'billing_cycle_day', 'created_at',
             'total_bills', 'total_billed_amount', 'total_paid_amount', 'total_pending_amount',
             'is_defaulter', 'has_overdue',
             'custom_prices'

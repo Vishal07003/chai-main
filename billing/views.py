@@ -62,6 +62,7 @@ from .serializers import (
     CompanySerializer,
     CompanyProductPriceSerializer,
     CustomerSerializer,
+    CustomerDirectorySerializer,
     InvoiceDetailSerializer,
     InvoiceCreateSerializer,
     PaymentSerializer,
@@ -78,7 +79,7 @@ from .pdf_generator import generate_invoice_pdf, generate_payment_receipt_pdf
 from .ledger_service import LedgerService
 from .payment_service import PaymentAllocationService
 from .draft_service import DraftBillingService
-from accounts.permissions import IsOwnerUser
+from accounts.permissions import IsOwnerUser, CustomerDirectoryPermission
 
 class CompanyViewSet(viewsets.ModelViewSet):
     """
@@ -90,7 +91,7 @@ class CompanyViewSet(viewsets.ModelViewSet):
     """
     queryset = Company.objects.all().order_by('name')
     serializer_class = CompanySerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsOwnerUser]  # was open to any account
 
     def get_queryset(self):
         queryset = super().get_queryset()
@@ -251,7 +252,13 @@ class CustomerViewSet(viewsets.ModelViewSet):
     """
     queryset = Customer.objects.all().order_by('-created_at')
     serializer_class = CustomerSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    # Was IsAuthenticated only: any account could read balances and edit/delete customers.
+    permission_classes = [permissions.IsAuthenticated, CustomerDirectoryPermission]
+
+    def get_serializer_class(self):
+        user = self.request.user
+        is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        return CustomerSerializer if is_owner else CustomerDirectorySerializer
 
     def get_queryset(self):
         queryset = super().get_queryset()
@@ -531,7 +538,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
     - Dashboard metrics aggregation
     """
     queryset = Invoice.objects.select_related('customer', 'company', 'order').prefetch_related('items', 'payments', 'allocations', 'audit_logs').all().order_by('-created_at')
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsOwnerUser]  # was open to any account
 
     def get_serializer_class(self):
         if self.action == 'create':

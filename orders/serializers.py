@@ -14,6 +14,7 @@ from products.serializers import ProductSerializer
 class OrderItemReadSerializer(serializers.ModelSerializer):
     product_details = ProductSerializer(source='product', read_only=True)
     product_name = serializers.SerializerMethodField()
+    product_name_hi = serializers.SerializerMethodField()
     unit_price = serializers.DecimalField(source='price', max_digits=10, decimal_places=2, read_only=True)
     ordered_quantity = serializers.IntegerField(source='quantity', read_only=True)
     delivered_quantity = serializers.SerializerMethodField()
@@ -22,13 +23,16 @@ class OrderItemReadSerializer(serializers.ModelSerializer):
     class Meta:
         model = OrderItem
         fields = [
-            'id', 'product', 'product_name', 'product_details', 'quantity', 'ordered_quantity',
+            'id', 'product', 'product_name', 'product_name_hi', 'product_details', 'quantity', 'ordered_quantity',
             'delivered_quantity', 'has_discrepancy', 'price', 'unit_price'
         ]
         read_only_fields = fields
 
     def get_product_name(self, obj):
         return obj.product.name if obj.product else 'Item'
+
+    def get_product_name_hi(self, obj):
+        return obj.product.name_hi if obj.product else ''
 
     def get_delivered_quantity(self, obj):
         delivery = getattr(obj.order, 'delivery', None)
@@ -52,6 +56,8 @@ class OrderSerializer(serializers.ModelSerializer):
     order_number = serializers.SerializerMethodField()
     items = OrderItemReadSerializer(many=True, read_only=True)
     customer_name = serializers.SerializerMethodField()
+    customer_name_hi = serializers.SerializerMethodField()
+    delivery_address_hi = serializers.SerializerMethodField()
     customer_phone = serializers.SerializerMethodField()
     customer_avatar_url = serializers.SerializerMethodField()
     delivery_partner_id = serializers.SerializerMethodField()
@@ -63,8 +69,8 @@ class OrderSerializer(serializers.ModelSerializer):
     class Meta:
         model = Order
         fields = [
-            'id', 'order_number', 'customer', 'customer_profile', 'customer_name', 'customer_phone', 'customer_avatar_url', 'company',
-            'status', 'total_amount', 'delivery_address', 'notes',
+            'id', 'order_number', 'customer', 'customer_profile', 'customer_name', 'customer_name_hi', 'customer_phone', 'customer_avatar_url', 'company',
+            'status', 'total_amount', 'delivery_address', 'delivery_address_hi', 'notes',
             'scheduled_delivery_date', 'scheduled_delivery_time',
             'delivery_partner_id', 'delivery_partner_name', 'delivery_status',
             'has_invoice', 'invoice_number', 'order_type', 'created_at', 'updated_at', 'items'
@@ -88,6 +94,16 @@ class OrderSerializer(serializers.ModelSerializer):
         if hasattr(obj, 'recurring_execution') and obj.recurring_execution is not None:
             return 'Scheduled'
         return 'One-Time'
+
+    def get_customer_name_hi(self, obj):
+        return obj.customer_profile.name_hi if obj.customer_profile else ''
+
+    def get_delivery_address_hi(self, obj):
+        # Only when the order goes to the customer's saved address; a typed one-off address has no Hindi.
+        profile = obj.customer_profile
+        if profile and profile.address_hi and (obj.delivery_address or '').strip() == (profile.address or '').strip():
+            return profile.address_hi
+        return ''
 
     def get_customer_name(self, obj):
         if obj.customer_profile:
@@ -237,6 +253,10 @@ class OrderCreateSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({'delivery_partner_id': "No delivery partner profile linked to your account."})
             # Force assigned partner to be themselves
             attrs['delivery_partner_id'] = partner.id
+            # Prices on partner-placed orders come only from the server price list:
+            # a partner may not request a discount by sending requested_price.
+            for item in attrs.get('items', []):
+                item.pop('requested_price', None)
 
         if customer_id:
             from billing.models import Customer
