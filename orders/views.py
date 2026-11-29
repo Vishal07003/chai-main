@@ -3,16 +3,18 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from django.utils import timezone
+from django.db import transaction
 from django.db.models import Q
 from decimal import Decimal
 from .models import (
     Order, OrderItem, PriceOverrideRequest, RecurringOrder, RecurringOrderItem,
     RecurringOrderExecution, GlobalRecurringNotificationSetting,
-    DailyDeliverySchedule, DailyDeliveryScheduleItem, ScheduleCancellationException
+    DailyDeliverySchedule, DailyDeliveryScheduleItem, DailyDeliveryScheduleSlot, ScheduleCancellationException
 )
 from .serializers import (
     OrderSerializer,
     OrderCreateSerializer,
+    OrderEditSerializer,
     PriceOverrideRequestSerializer,
     RecurringOrderSerializer,
     RecurringOrderCreateUpdateSerializer,
@@ -48,6 +50,9 @@ class OrderViewSet(viewsets.ModelViewSet):
     def get_serializer_class(self):
         if self.action == 'create':
             return OrderCreateSerializer
+        if self.action in ['update', 'partial_update']:
+            if hasattr(self, 'request') and self.request and ('items' in self.request.data or 'notes' in self.request.data or 'delivery_address' in self.request.data):
+                return OrderEditSerializer
         return OrderSerializer
 
     def get_queryset(self):
@@ -78,7 +83,12 @@ class OrderViewSet(viewsets.ModelViewSet):
             return queryset
 
         if hasattr(user, 'profile') and user.profile.role == 'delivery':
-            return queryset.filter(delivery__driver=user)
+            return queryset.filter(
+                Q(delivery__driver=user) |
+                Q(delivery__driver__partner_profile__user=user) |
+                Q(daily_schedule_execution__schedule__delivery_partner__user=user) |
+                Q(recurring_execution__recurring_order__delivery_partner__user=user)
+            ).distinct()
 
         return queryset.filter(customer=user)
 
@@ -86,22 +96,49 @@ class OrderViewSet(viewsets.ModelViewSet):
         user = self.request.user
         instance = serializer.instance
         is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        is_assigned_driver = hasattr(instance, 'delivery') and instance.delivery and instance.delivery.driver == user
 
         if 'customer' in self.request.data:
             raise PermissionDenied("Order customer cannot be reassigned.")
+
+        # Prevent editing of delivered or cancelled orders
+        if instance.status in ('delivered', 'cancelled'):
+            raise ValidationError({'error': f"Cannot modify an order that is already '{instance.status}'."})
+        if hasattr(instance, 'delivery') and instance.delivery and instance.delivery.status in ('delivered', 'failed'):
+            raise ValidationError({'error': f"Cannot modify an order whose delivery is '{instance.delivery.status}'."})
+
+        # Permissions check: Only Owner, Customer (if pending), or assigned Delivery Partner can update
+        if not is_owner and not is_assigned_driver and instance.customer != user:
+            raise PermissionDenied("You do not have permission to modify this order.")
+
+        # Prevent delivery partner from modifying in-progress deliveries (picked_up / on_the_way)
+        if not is_owner and is_assigned_driver:
+            if instance.status in ('preparing', 'out_for_delivery') or (
+                hasattr(instance, 'delivery') and instance.delivery and instance.delivery.status in ('picked_up', 'on_the_way')
+            ):
+                raise ValidationError({'error': "Cannot modify an order that is already in progress. Only upcoming orders can be modified."})
 
         new_status = self.request.data.get('status')
         current_status = instance.status
 
         if not is_owner:
-            if new_status == 'cancelled':
-                if current_status != 'pending':
-                    raise ValidationError({
-                        'status': f"Cannot cancel order in '{current_status}' status. Only pending orders can be cancelled."
-                    })
-                serializer.save(status='cancelled')
-                return
-            raise PermissionDenied("Customers can only cancel pending orders. Status cannot be modified.")
+            if is_assigned_driver:
+                # Delivery Partner can edit upcoming order items/details, but status changes should use cancel-order or delivery status
+                if new_status and new_status != current_status:
+                    if new_status == 'cancelled':
+                        raise ValidationError({'status': "Use the cancel-order action to cancel with a mandatory reason."})
+                    else:
+                        raise PermissionDenied("Delivery partners update progress status via the delivery service.")
+            else:
+                # Customer
+                if new_status == 'cancelled':
+                    if current_status != 'pending':
+                        raise ValidationError({
+                            'status': f"Cannot cancel order in '{current_status}' status. Only pending orders can be cancelled."
+                        })
+                    serializer.save(status='cancelled')
+                    return
+                raise PermissionDenied("Customers can only cancel pending orders. Status cannot be modified.")
 
         if new_status and new_status != current_status:
             allowed = self.ALLOWED_TRANSITIONS.get(current_status, [])
@@ -111,6 +148,25 @@ class OrderViewSet(viewsets.ModelViewSet):
                 })
 
         instance = serializer.save()
+
+        # If updated by assigned Delivery Partner, notify Owner about order detail / slot changes
+        if not is_owner and is_assigned_driver:
+            try:
+                from notifications.services import NotificationService
+                c_name = instance.customer_profile.name if instance.customer_profile else instance.customer.username
+                NotificationService.on_schedule_modified_by_partner(
+                    schedule=getattr(instance, 'daily_schedule_execution', None) and instance.daily_schedule_execution.schedule or None,
+                    action_type="Order Delivery Updated",
+                    details=f"Order #{instance.id} for {c_name} updated by partner (time: {instance.scheduled_delivery_time or 'standard'})",
+                    partner_user=user,
+                ) if getattr(instance, 'daily_schedule_execution', None) else NotificationService.send_to_role(
+                    role='owner',
+                    title=f"Order #{instance.id} Updated by Delivery Partner",
+                    body=f"{user.get_full_name() or user.username} updated details for Order #{instance.id} ({c_name}).",
+                    data={'type': 'order_updated_by_partner', 'order_id': instance.id, 'screen': 'Orders'}
+                )
+            except Exception as e:
+                logger.warning(f"Failed to notify owner of order update by partner: {e}")
 
         if new_status and new_status != current_status:
             from notifications.services import NotificationService
@@ -124,6 +180,69 @@ class OrderViewSet(viewsets.ModelViewSet):
         if instance.has_invoice:
             raise ValidationError({'error': 'Cannot delete order that has an associated official invoice.'})
         instance.delete()
+
+    @action(detail=True, methods=['post'], url_path='cancel-order')
+    def cancel_order(self, request, pk=None):
+        """
+        Cancel an upcoming order with a mandatory cancellation reason.
+        Enforces permissions:
+        - Owner/Admin: can cancel any non-completed, non-invoiced order.
+        - Assigned Delivery Boy: can cancel only his own assigned upcoming order.
+        Completed orders (status='delivered' or delivery status='delivered') cannot be cancelled.
+        """
+        order = self.get_object()
+        user = request.user
+        is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        is_assigned_driver = hasattr(order, 'delivery') and order.delivery and order.delivery.driver == user
+
+        if not is_owner and not is_assigned_driver:
+            raise PermissionDenied("You do not have permission to cancel this order.")
+
+        # Prevent cancellation of completed or already cancelled orders
+        if order.status in ('delivered', 'cancelled'):
+            raise ValidationError({'error': f"Cannot cancel order in '{order.status}' status."})
+        if hasattr(order, 'delivery') and order.delivery and order.delivery.status == 'delivered':
+            raise ValidationError({'error': "Cannot cancel an order that has already been delivered."})
+        if order.has_invoice:
+            raise ValidationError({'error': "Cannot cancel an order with an official invoice attached."})
+
+        reason = request.data.get('reason', '').strip()
+        if not reason:
+            raise ValidationError({'reason': 'Cancellation reason is mandatory.'})
+
+        with transaction.atomic():
+            order.status = 'cancelled'
+            order.notes = f"{order.notes}\n[Cancelled]: {reason}" if order.notes else f"[Cancelled]: {reason}"
+            order.save(update_fields=['status', 'notes', 'updated_at'])
+
+            if hasattr(order, 'delivery') and order.delivery:
+                order.delivery.status = 'failed'
+                order.delivery.failure_reason = reason
+                order.delivery.save(update_fields=['status', 'failure_reason', 'updated_at'])
+
+            from notifications.services import NotificationService
+            NotificationService.on_order_status_updated(order)
+
+            # If cancelled by assigned delivery partner, notify Owner with mandatory reason
+            if not is_owner and is_assigned_driver:
+                c_name = order.customer_profile.name if order.customer_profile else order.customer.username
+                NotificationService.send_to_role(
+                    role='owner',
+                    title=f"Order #{order.id} Cancelled by Partner",
+                    body=f"{user.get_full_name() or user.username} cancelled delivery for {c_name}. Reason: {reason}",
+                    data={
+                        'type': 'order_cancelled_by_partner',
+                        'order_id': order.id,
+                        'reason': reason,
+                        'screen': 'Orders'
+                    }
+                )
+
+        return Response({
+            'success': True,
+            'message': f"Order #{order.id} has been cancelled successfully.",
+            'order': OrderSerializer(order).data,
+        }, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=['get'], url_path='invoice-preview')
     def invoice_preview(self, request, pk=None):
@@ -527,13 +646,14 @@ class DailyDeliveryScheduleViewSet(viewsets.ModelViewSet):
     """
     CRUD and Operations for Customer Daily Delivery Schedules.
     - Owner can create, edit, deactivate, or delete schedules.
+    - Assigned Delivery Partners can view and manage future slots/pause/resume for their own assigned customers.
     - Date-specific skip: cancel_date action.
     - On-demand date run: generate_date action.
     """
-    permission_classes = [permissions.IsAuthenticated, IsOwnerUser]
+    permission_classes = [permissions.IsAuthenticated]
     queryset = DailyDeliverySchedule.objects.select_related(
-        'customer_profile', 'customer_user', 'delivery_partner'
-    ).prefetch_related('items', 'items__product', 'cancellation_exceptions').all()
+        'customer_profile', 'customer_user', 'delivery_partner', 'delivery_partner__user'
+    ).prefetch_related('items', 'items__product', 'slots', 'slots__product', 'cancellation_exceptions').all()
 
     def get_serializer_class(self):
         if self.action in ['create', 'update', 'partial_update']:
@@ -541,7 +661,14 @@ class DailyDeliveryScheduleViewSet(viewsets.ModelViewSet):
         return DailyDeliveryScheduleSerializer
 
     def get_queryset(self):
+        user = self.request.user
         qs = super().get_queryset()
+
+        is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        if not is_owner:
+            # Delivery Partner can only access schedules where they are the fixed assigned partner
+            qs = qs.filter(delivery_partner__user=user)
+
         customer_id = self.request.query_params.get('customer')
         if customer_id:
             qs = qs.filter(customer_profile_id=customer_id)
@@ -549,6 +676,164 @@ class DailyDeliveryScheduleViewSet(viewsets.ModelViewSet):
         if is_active is not None:
             qs = qs.filter(is_active=is_active.lower() in ['true', '1'])
         return qs
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        if not is_owner:
+            raise PermissionDenied("Only the business owner can create new recurring customer schedules.")
+        serializer.save()
+
+    def perform_update(self, serializer):
+        user = self.request.user
+        instance = serializer.instance
+        is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        is_assigned_driver = instance.delivery_partner and instance.delivery_partner.user == user
+
+        if not is_owner and not is_assigned_driver:
+            raise PermissionDenied("You can only manage schedules assigned to you.")
+
+        # If Delivery Partner is editing:
+        # Prevent partner from changing fixed delivery partner or customer profile
+        if not is_owner and is_assigned_driver:
+            if 'delivery_partner_id' in self.request.data and self.request.data['delivery_partner_id'] != instance.delivery_partner_id:
+                raise PermissionDenied("Delivery partners cannot reassign delivery partner.")
+            if 'customer_id' in self.request.data and self.request.data['customer_id'] != instance.customer_profile_id:
+                raise PermissionDenied("Delivery partners cannot change customer profile.")
+
+        updated_schedule = serializer.save()
+
+        # Notify Owner if change made by delivery partner
+        if not is_owner and is_assigned_driver:
+            try:
+                from notifications.services import NotificationService
+                NotificationService.on_schedule_modified_by_partner(
+                    schedule=updated_schedule,
+                    action_type="Schedule Updated",
+                    details=f"Slots / schedule updated for {updated_schedule.customer_profile.name if updated_schedule.customer_profile else 'customer'}",
+                    partner_user=user,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to notify owner of schedule edit by partner: {e}")
+
+    def perform_destroy(self, instance):
+        user = self.request.user
+        is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        if not is_owner:
+            raise PermissionDenied("Only owners can delete delivery schedules.")
+        instance.delete()
+
+    @action(detail=True, methods=['post'], url_path='pause-schedule')
+    def pause_schedule(self, request, pk=None):
+        """
+        Pause or Resume recurring schedule slots for future deliveries.
+        Can be performed by Owner or the assigned Delivery Partner.
+        Applies strictly to future deliveries; historical & existing orders are untouched.
+        Notifies Owner if performed by Delivery Partner.
+        """
+        schedule = self.get_object()
+        user = request.user
+        is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        is_assigned_driver = schedule.delivery_partner and schedule.delivery_partner.user == user
+
+        if not is_owner and not is_assigned_driver:
+            raise PermissionDenied("You can only manage schedules assigned to you.")
+
+        pause_val = request.data.get('pause', None)
+        if pause_val is None:
+            # Toggle
+            schedule.is_active = not schedule.is_active
+        else:
+            schedule.is_active = not bool(pause_val)
+
+        schedule.save(update_fields=['is_active', 'updated_at'])
+
+        status_label = "Active (Resumed)" if schedule.is_active else "Paused"
+        if not is_owner and is_assigned_driver:
+            try:
+                from notifications.services import NotificationService
+                NotificationService.on_schedule_modified_by_partner(
+                    schedule=schedule,
+                    action_type="Schedule Paused" if not schedule.is_active else "Schedule Resumed",
+                    details=f"Schedule set to {status_label} for upcoming deliveries",
+                    partner_user=user,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to notify owner: {e}")
+
+        return Response({
+            'success': True,
+            'is_active': schedule.is_active,
+            'message': f"Schedule for {schedule.customer_profile.name if schedule.customer_profile else 'Customer'} is now {status_label}.",
+            'schedule': DailyDeliveryScheduleSerializer(schedule).data,
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='update-slots')
+    def update_slots(self, request, pk=None):
+        """
+        Delivery Boy / Owner direct action to update recurring slots:
+        - slots: [{'delivery_time': 'HH:MM:SS', 'product_id': int, 'quantity': int, 'unit_price': optional}]
+        Applies only to future deliveries.
+        Notifies Owner if performed by Delivery Partner.
+        """
+        schedule = self.get_object()
+        user = request.user
+        is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        is_assigned_driver = schedule.delivery_partner and schedule.delivery_partner.user == user
+
+        if not is_owner and not is_assigned_driver:
+            raise PermissionDenied("You can only manage schedules assigned to you.")
+
+        slots_data = request.data.get('slots', [])
+        if not slots_data:
+            raise ValidationError({'slots': 'At least one slot must be provided.'})
+
+        # Validate duplicate delivery times
+        slot_times = [s.get('delivery_time', '')[:5] for s in slots_data]
+        if len(slot_times) != len(set(slot_times)):
+            raise ValidationError({'slots': 'Duplicate delivery times for the same schedule are not allowed.'})
+
+        from products.models import Product
+        product_ids = [s.get('product_id') for s in slots_data]
+        products = {p.id: p for p in Product.objects.filter(id__in=product_ids)}
+
+        with transaction.atomic():
+            schedule.slots.all().delete()
+            for s in slots_data:
+                pid = s.get('product_id')
+                if pid not in products:
+                    raise ValidationError({'slots': f"Product {pid} does not exist."})
+                prod = products[pid]
+                time_str = s.get('delivery_time')
+                qty = int(s.get('quantity', 1))
+                uprice = Decimal(str(s.get('unit_price') or prod.price or '0.00'))
+
+                DailyDeliveryScheduleSlot.objects.create(
+                    schedule=schedule,
+                    delivery_time=time_str,
+                    product=prod,
+                    quantity=qty,
+                    unit_price=uprice
+                )
+
+        if not is_owner and is_assigned_driver:
+            try:
+                from notifications.services import NotificationService
+                NotificationService.on_schedule_modified_by_partner(
+                    schedule=schedule,
+                    action_type="Slots Updated",
+                    details=f"Updated {len(slots_data)} delivery slot(s) for future deliveries",
+                    partner_user=user,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to notify owner: {e}")
+
+        fresh = self.get_queryset().get(id=schedule.id)
+        return Response({
+            'success': True,
+            'message': "Recurring schedule slots updated for future deliveries.",
+            'schedule': DailyDeliveryScheduleSerializer(fresh).data,
+        }, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=['post'], url_path='cancel-date')
     def cancel_date(self, request, pk=None):

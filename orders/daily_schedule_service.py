@@ -42,7 +42,7 @@ class DailyScheduleService:
     def generate_orders_for_date(cls, target_date: date = None) -> dict:
         """
         Executes order generation for all active schedules for target_date.
-        - Guarantees exactly ONE order per (schedule, target_date).
+        - Guarantees orders per schedule or multi-slot schedule per target_date.
         - Assigns the fixed Delivery Partner.
         - Enforces idempotency via DailyScheduleOrderExecution.
         - Skips cancelled dates (ScheduleCancellationException).
@@ -54,7 +54,7 @@ class DailyScheduleService:
 
         schedules = DailyDeliverySchedule.objects.filter(is_active=True).select_related(
             'customer_profile', 'customer_user', 'delivery_partner', 'delivery_partner__user'
-        ).prefetch_related('items', 'items__product', 'cancellation_exceptions')
+        ).prefetch_related('items', 'items__product', 'slots', 'slots__product', 'cancellation_exceptions')
 
         generated_orders = []
         skipped_existing = []
@@ -66,14 +66,35 @@ class DailyScheduleService:
                 skipped_ineligible.append(schedule.id)
                 continue
 
-            # 2. Strict Idempotency check: exactly 1 order per schedule per delivery date
-            if DailyScheduleOrderExecution.objects.filter(schedule=schedule, delivery_date=target_date).exists():
-                skipped_existing.append(schedule.id)
-                continue
+            slots = list(schedule.slots.all())
+            if slots:
+                # Group slots by delivery_time
+                slots_by_time = {}
+                for slot in slots:
+                    t = slot.delivery_time
+                    if t not in slots_by_time:
+                        slots_by_time[t] = []
+                    slots_by_time[t].append(slot)
 
-            order = cls._create_scheduled_order(schedule, target_date)
-            if order:
-                generated_orders.append(order)
+                for slot_time, slot_items in slots_by_time.items():
+                    if DailyScheduleOrderExecution.objects.filter(
+                        schedule=schedule, delivery_date=target_date, delivery_time=slot_time
+                    ).exists():
+                        skipped_existing.append(schedule.id)
+                        continue
+
+                    order = cls._create_scheduled_order_for_slot(schedule, target_date, slot_time, slot_items)
+                    if order:
+                        generated_orders.append(order)
+            else:
+                # 2. Strict Idempotency check: order per schedule per delivery date
+                if DailyScheduleOrderExecution.objects.filter(schedule=schedule, delivery_date=target_date).exists():
+                    skipped_existing.append(schedule.id)
+                    continue
+
+                order = cls._create_scheduled_order(schedule, target_date)
+                if order:
+                    generated_orders.append(order)
 
         logger.info(
             f"[DailyScheduleService] Date: {target_date} -> Generated: {len(generated_orders)}, "
@@ -87,6 +108,76 @@ class DailyScheduleService:
             'skipped_existing_count': len(skipped_existing),
             'skipped_ineligible_count': len(skipped_ineligible),
         }
+
+    @classmethod
+    def _create_scheduled_order_for_slot(cls, schedule: DailyDeliverySchedule, target_date: date, slot_time: time, slot_items: list) -> Order:
+        """Atomically creates an Order for a specific slot of a multi-slot schedule."""
+        if not slot_items:
+            return None
+
+        pricing_entity = schedule.customer_profile or getattr(schedule.customer_profile, 'company', None)
+        delivery_address = schedule.delivery_address or getattr(schedule.customer_profile, 'address', '') or 'Store Counter'
+
+        with transaction.atomic():
+            if DailyScheduleOrderExecution.objects.filter(
+                schedule=schedule, delivery_date=target_date, delivery_time=slot_time
+            ).exists():
+                return None
+
+            total = Decimal('0.00')
+            order = Order.objects.create(
+                customer=schedule.customer_user,
+                customer_profile=schedule.customer_profile,
+                company=getattr(schedule.customer_profile, 'company', None),
+                status='pending',
+                total_amount=Decimal('0.00'),
+                delivery_address=delivery_address,
+                scheduled_delivery_date=target_date,
+                scheduled_delivery_time=slot_time,
+                notes=schedule.notes or f"Daily Delivery Schedule #{schedule.id} (Slot {slot_time})",
+            )
+
+            for it in slot_items:
+                if it.unit_price and it.unit_price > 0:
+                    unit_p = it.unit_price
+                else:
+                    unit_p = InvoicingService.resolve_item_unit_price(
+                        pricing_entity, it.product, it.quantity
+                    )
+                OrderItem.objects.create(
+                    order=order,
+                    product=it.product,
+                    quantity=it.quantity,
+                    price=unit_p
+                )
+                total += (unit_p * it.quantity)
+
+            order.total_amount = total
+            order.save(update_fields=['total_amount'])
+
+            driver_user = schedule.delivery_partner.user if schedule.delivery_partner else None
+            delivery = Delivery.objects.create(
+                order=order,
+                driver=driver_user,
+                status='assigned'
+            )
+
+            DailyScheduleOrderExecution.objects.create(
+                schedule=schedule,
+                order=order,
+                delivery_date=target_date,
+                delivery_time=slot_time
+            )
+
+            ScheduleNotificationTracker.objects.create(
+                order=order,
+                schedule=schedule,
+                delivery_date=target_date,
+                delivery_time=slot_time,
+            )
+
+            logger.info(f"Generated scheduled Order #{order.id} for Schedule #{schedule.id} (Slot {slot_time}) on {target_date}")
+            return order
 
     @classmethod
     def _create_scheduled_order(cls, schedule: DailyDeliverySchedule, target_date: date) -> Order:

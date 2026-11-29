@@ -269,7 +269,7 @@ class DailyDeliverySchedule(models.Model):
     Customer-specific Daily Delivery Schedule:
     - Customer (Profile & User reference)
     - Selected delivery weekdays (0=Mon, 1=Tue, ..., 6=Sun)
-    - Customer-specific delivery time (e.g. 10:00:00)
+    - Default target delivery time (e.g. 10:00:00)
     - Fixed assigned DeliveryPartner (never changed automatically)
     - Notification lead time in minutes (default 30)
     - Start date and optional end date
@@ -369,6 +369,49 @@ class DailyDeliverySchedule(models.Model):
         return True
 
 
+class DailyDeliveryScheduleSlot(models.Model):
+    """
+    Delivery slot for a DailyDeliverySchedule supporting multi-slot schedules.
+    Each slot defines a distinct delivery_time, product, and quantity.
+    Duplicate times within the same schedule are prevented.
+    """
+    schedule = models.ForeignKey(
+        DailyDeliverySchedule,
+        on_delete=models.CASCADE,
+        related_name='slots'
+    )
+    delivery_time = models.TimeField(
+        help_text="Slot delivery time (e.g. 08:00:00)"
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.PROTECT,
+        related_name='schedule_slots'
+    )
+    quantity = models.PositiveIntegerField(
+        default=1
+    )
+    unit_price = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Optional negotiated unit price snapshot; 0.00 resolves standard rate"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['delivery_time', 'id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['schedule', 'delivery_time', 'product'],
+                name='unique_schedule_slot_time_product'
+            )
+        ]
+
+    def __str__(self):
+        return f"Slot @ {self.delivery_time}: {self.quantity}x {self.product.name} (Schedule #{self.schedule_id})"
+
+
 class DailyDeliveryScheduleItem(models.Model):
     """Product-wise quantities for a DailyDeliverySchedule."""
     schedule = models.ForeignKey(
@@ -426,7 +469,7 @@ class ScheduleCancellationException(models.Model):
 class DailyScheduleOrderExecution(models.Model):
     """
     Strict Idempotency Ledger:
-    - Exactly ONE order generated per (schedule, delivery_date)
+    - Order generated per (schedule, delivery_date, delivery_time)
     - Repeated scheduler runs never produce duplicate orders
     """
     schedule = models.ForeignKey(
@@ -442,14 +485,19 @@ class DailyScheduleOrderExecution(models.Model):
     delivery_date = models.DateField(
         db_index=True
     )
+    delivery_time = models.TimeField(
+        null=True,
+        blank=True,
+        help_text="Target slot delivery time"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        unique_together = ('schedule', 'delivery_date')
         ordering = ['-delivery_date']
 
     def __str__(self):
-        return f"Schedule #{self.schedule_id} on {self.delivery_date} -> Order #{self.order_id}"
+        t_str = f" @ {self.delivery_time}" if self.delivery_time else ""
+        return f"Schedule #{self.schedule_id} on {self.delivery_date}{t_str} -> Order #{self.order_id}"
 
 
 class ScheduleNotificationTracker(models.Model):

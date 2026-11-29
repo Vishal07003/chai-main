@@ -5,7 +5,8 @@ from django.utils import timezone
 from .models import (
     Order, OrderItem, PriceOverrideRequest, RecurringOrder, RecurringOrderItem,
     RecurringOrderExecution, GlobalRecurringNotificationSetting,
-    DailyDeliverySchedule, DailyDeliveryScheduleItem, ScheduleCancellationException
+    DailyDeliverySchedule, DailyDeliveryScheduleItem, DailyDeliveryScheduleSlot,
+    ScheduleCancellationException
 )
 from products.models import Product
 from products.serializers import ProductSerializer
@@ -52,6 +53,7 @@ class OrderSerializer(serializers.ModelSerializer):
     items = OrderItemReadSerializer(many=True, read_only=True)
     customer_name = serializers.SerializerMethodField()
     customer_phone = serializers.SerializerMethodField()
+    customer_avatar_url = serializers.SerializerMethodField()
     delivery_partner_id = serializers.SerializerMethodField()
     delivery_partner_name = serializers.SerializerMethodField()
     delivery_status = serializers.SerializerMethodField()
@@ -61,15 +63,21 @@ class OrderSerializer(serializers.ModelSerializer):
     class Meta:
         model = Order
         fields = [
-            'id', 'order_number', 'customer', 'customer_profile', 'customer_name', 'customer_phone', 'company',
+            'id', 'order_number', 'customer', 'customer_profile', 'customer_name', 'customer_phone', 'customer_avatar_url', 'company',
             'status', 'total_amount', 'delivery_address', 'notes',
             'scheduled_delivery_date', 'scheduled_delivery_time',
             'delivery_partner_id', 'delivery_partner_name', 'delivery_status',
             'has_invoice', 'invoice_number', 'order_type', 'created_at', 'updated_at', 'items'
         ]
-        read_only_fields = ['id', 'order_number', 'customer', 'customer_name', 'customer_phone', 'delivery_partner_id', 'delivery_partner_name', 'delivery_status', 'total_amount', 'has_invoice', 'invoice_number', 'order_type', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'order_number', 'customer', 'customer_name', 'customer_phone', 'customer_avatar_url', 'delivery_partner_id', 'delivery_partner_name', 'delivery_status', 'total_amount', 'has_invoice', 'invoice_number', 'order_type', 'created_at', 'updated_at']
 
     order_type = serializers.SerializerMethodField()
+
+    def get_customer_avatar_url(self, obj):
+        name = self.get_customer_name(obj) or 'Customer'
+        import urllib.parse
+        encoded = urllib.parse.quote(name)
+        return f"https://ui-avatars.com/api/?name={encoded}&background=8C331A&color=FFF&bold=true"
 
     def get_order_number(self, obj):
         return f"ORD-{obj.id:04d}" if obj.id else f"ORD-{obj.id}"
@@ -121,6 +129,69 @@ class OrderSerializer(serializers.ModelSerializer):
             return obj.invoice.invoice_number
         return None
 
+class OrderEditSerializer(serializers.ModelSerializer):
+    """
+    Serializer for editing upcoming orders (by Owner or assigned Delivery Partner).
+    Permitted modifications: items (quantities), notes, delivery_address, scheduled_delivery_time.
+    Preserves pricing entity and automatically recalculates item pricing and total_amount.
+    """
+    items = OrderItemWriteSerializer(many=True, required=False)
+
+    class Meta:
+        model = Order
+        fields = [
+            'id', 'delivery_address', 'notes', 'scheduled_delivery_date',
+            'scheduled_delivery_time', 'items'
+        ]
+
+    def validate_items(self, value):
+        if value is not None and len(value) == 0:
+            raise serializers.ValidationError("Order must include at least one item.")
+        return value
+
+    def update(self, instance, validated_data):
+        items_data = validated_data.pop('items', None)
+
+        with transaction.atomic():
+            for attr, val in validated_data.items():
+                setattr(instance, attr, val)
+
+            if items_data is not None:
+                instance.items.all().delete()
+
+                product_ids = [item['product_id'] for item in items_data]
+                products = {p.id: p for p in Product.objects.filter(id__in=product_ids)}
+
+                from billing.invoicing_service import InvoicingService
+                pricing_entity = instance.customer_profile or instance.company
+
+                total = Decimal('0.00')
+                for item_data in items_data:
+                    pid = item_data['product_id']
+                    qty = item_data['quantity']
+                    req_price = item_data.get('requested_price')
+
+                    if pid not in products:
+                        raise serializers.ValidationError({'items': f"Product ID {pid} does not exist."})
+
+                    product = products[pid]
+                    standard_rate = InvoicingService.resolve_item_unit_price(pricing_entity, product, qty)
+                    final_price = standard_rate if req_price is None else req_price
+
+                    OrderItem.objects.create(
+                        order=instance,
+                        product=product,
+                        quantity=qty,
+                        price=final_price
+                    )
+                    total += (final_price * qty)
+
+                instance.total_amount = total
+
+            instance.save()
+
+        return instance
+
 class OrderCreateSerializer(serializers.ModelSerializer):
     customer_id = serializers.IntegerField(required=False, allow_null=True)
     company_id = serializers.IntegerField(required=False, allow_null=True)
@@ -150,11 +221,22 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         # If user is owner/staff placing an order, require explicit registered customer profile.
         # Corporate entity selection (company_id) is optional and does not replace customer selection.
         is_staff_or_owner = user and (user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner'))
-        if is_staff_or_owner:
+        is_delivery = user and hasattr(user, 'profile') and user.profile.role == 'delivery'
+
+        if is_staff_or_owner or is_delivery:
             if not customer_id:
                 raise serializers.ValidationError({
                     'customer_id': "A registered customer must be selected to create an order."
                 })
+
+        # If placed by Delivery Partner, enforce that delivery_partner_id is their own profile
+        if is_delivery:
+            from deliveries.models import DeliveryPartner
+            partner = DeliveryPartner.objects.filter(user=user).first()
+            if not partner:
+                raise serializers.ValidationError({'delivery_partner_id': "No delivery partner profile linked to your account."})
+            # Force assigned partner to be themselves
+            attrs['delivery_partner_id'] = partner.id
 
         if customer_id:
             from billing.models import Customer
@@ -654,6 +736,22 @@ class RecurringOrderCreateUpdateSerializer(serializers.ModelSerializer):
 # APPROVED FEATURE: DAILY DELIVERY SCHEDULE SERIALIZERS
 # ============================================================================
 
+class DailyDeliveryScheduleSlotSerializer(serializers.ModelSerializer):
+    product_name = serializers.CharField(source='product.name', read_only=True)
+    product_price = serializers.DecimalField(source='product.price', max_digits=10, decimal_places=2, read_only=True)
+
+    class Meta:
+        model = DailyDeliveryScheduleSlot
+        fields = ['id', 'delivery_time', 'product', 'product_name', 'product_price', 'quantity', 'unit_price']
+
+
+class DailyDeliveryScheduleSlotWriteSerializer(serializers.Serializer):
+    delivery_time = serializers.TimeField()
+    product_id = serializers.IntegerField()
+    quantity = serializers.IntegerField(min_value=1)
+    unit_price = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, default=Decimal('0.00'))
+
+
 class DailyDeliveryScheduleItemSerializer(serializers.ModelSerializer):
     product_name = serializers.CharField(source='product.name', read_only=True)
     product_price = serializers.DecimalField(source='product.price', max_digits=10, decimal_places=2, read_only=True)
@@ -677,6 +775,7 @@ class ScheduleCancellationExceptionSerializer(serializers.ModelSerializer):
 
 class DailyDeliveryScheduleSerializer(serializers.ModelSerializer):
     items = DailyDeliveryScheduleItemSerializer(many=True, read_only=True)
+    slots = DailyDeliveryScheduleSlotSerializer(many=True, read_only=True)
     cancellation_exceptions = ScheduleCancellationExceptionSerializer(many=True, read_only=True)
     customer_name = serializers.CharField(source='customer_profile.name', read_only=True)
     customer_phone = serializers.CharField(source='customer_profile.phone', read_only=True)
@@ -691,7 +790,7 @@ class DailyDeliveryScheduleSerializer(serializers.ModelSerializer):
             'delivery_partner', 'delivery_partner_name', 'delivery_partner_phone',
             'delivery_time', 'notification_lead_time_minutes', 'weekdays',
             'delivery_address', 'start_date', 'end_date', 'is_active', 'notes',
-            'created_at', 'updated_at', 'items', 'cancellation_exceptions',
+            'created_at', 'updated_at', 'items', 'slots', 'cancellation_exceptions',
             'next_scheduled_delivery'
         ]
 
@@ -713,14 +812,15 @@ class DailyDeliveryScheduleSerializer(serializers.ModelSerializer):
 class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
     customer_id = serializers.IntegerField(write_only=True)
     delivery_partner_id = serializers.IntegerField(write_only=True)
-    items = DailyDeliveryScheduleItemWriteSerializer(many=True, write_only=True)
+    items = DailyDeliveryScheduleItemWriteSerializer(many=True, write_only=True, required=False)
+    slots = DailyDeliveryScheduleSlotWriteSerializer(many=True, write_only=True, required=False)
 
     class Meta:
         model = DailyDeliverySchedule
         fields = [
             'id', 'customer_id', 'delivery_partner_id', 'delivery_time',
             'notification_lead_time_minutes', 'weekdays', 'delivery_address',
-            'start_date', 'end_date', 'is_active', 'notes', 'items'
+            'start_date', 'end_date', 'is_active', 'notes', 'items', 'slots'
         ]
 
     def validate(self, attrs):
@@ -744,20 +844,28 @@ class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({'delivery_partner_id': 'Delivery partner does not exist.'})
 
         items = attrs.get('items', [])
-        if not items and self.instance is None:
-            raise serializers.ValidationError({'items': 'At least one product is required.'})
+        slots = attrs.get('slots', [])
+        if not items and not slots and self.instance is None:
+            raise serializers.ValidationError({'items': 'At least one delivery item or slot is required.'})
+
+        # Validate unique slot delivery times if multi-slots provided
+        if slots:
+            slot_times = [s['delivery_time'] for s in slots]
+            slot_time_strings = [str(t)[:5] for t in slot_times]
+            if len(slot_time_strings) != len(set(slot_time_strings)):
+                raise serializers.ValidationError({'slots': 'Duplicate delivery times for the same schedule are not allowed.'})
 
         return attrs
 
     def create(self, validated_data):
         items_data = validated_data.pop('items', [])
+        slots_data = validated_data.pop('slots', [])
         validated_data.pop('customer_id', None)
         validated_data.pop('delivery_partner_id', None)
 
         customer = self.context['validated_customer']
         partner = self.context['validated_partner']
 
-        # Determine customer user account if present, otherwise fallback to request user (owner)
         target_user = self.context['request'].user
         if customer.phone:
             from accounts.models import UserProfile
@@ -766,6 +874,10 @@ class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
                 target_user = p_user.user
 
         address = validated_data.pop('delivery_address', None) or customer.address or ''
+
+        # If slots are provided and delivery_time is not explicitly set or needs default, take first slot time
+        if slots_data and ('delivery_time' not in validated_data or not validated_data['delivery_time']):
+            validated_data['delivery_time'] = slots_data[0]['delivery_time']
 
         with transaction.atomic():
             schedule = DailyDeliverySchedule.objects.create(
@@ -776,8 +888,8 @@ class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
                 **validated_data
             )
 
-            product_ids = [it['product_id'] for it in items_data]
-            products = {p.id: p for p in Product.objects.filter(id__in=product_ids)}
+            all_product_ids = [it['product_id'] for it in items_data] + [s['product_id'] for s in slots_data]
+            products = {p.id: p for p in Product.objects.filter(id__in=set(all_product_ids))}
 
             for it in items_data:
                 pid = it['product_id']
@@ -792,10 +904,25 @@ class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
                     unit_price=uprice
                 )
 
+            for s in slots_data:
+                pid = s['product_id']
+                if pid not in products:
+                    raise serializers.ValidationError({'slots': f"Product {pid} does not exist."})
+                prod = products[pid]
+                uprice = s.get('unit_price') or prod.price or Decimal('0.00')
+                DailyDeliveryScheduleSlot.objects.create(
+                    schedule=schedule,
+                    delivery_time=s['delivery_time'],
+                    product=prod,
+                    quantity=s['quantity'],
+                    unit_price=uprice
+                )
+
         return schedule
 
     def update(self, instance, validated_data):
         items_data = validated_data.pop('items', None)
+        slots_data = validated_data.pop('slots', None)
         validated_data.pop('customer_id', None)
         partner_id = validated_data.pop('delivery_partner_id', None)
 
@@ -832,6 +959,24 @@ class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
                         schedule=instance,
                         product=prod,
                         quantity=it['quantity'],
+                        unit_price=uprice
+                    )
+
+            if slots_data is not None:
+                instance.slots.all().delete()
+                slot_product_ids = [s['product_id'] for s in slots_data]
+                products = {p.id: p for p in Product.objects.filter(id__in=slot_product_ids)}
+                for s in slots_data:
+                    pid = s['product_id']
+                    if pid not in products:
+                        raise serializers.ValidationError({'slots': f"Product {pid} does not exist."})
+                    prod = products[pid]
+                    uprice = s.get('unit_price') or prod.price or Decimal('0.00')
+                    DailyDeliveryScheduleSlot.objects.create(
+                        schedule=instance,
+                        delivery_time=s['delivery_time'],
+                        product=prod,
+                        quantity=s['quantity'],
                         unit_price=uprice
                     )
 

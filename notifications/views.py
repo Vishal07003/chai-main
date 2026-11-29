@@ -101,3 +101,18 @@ class NotificationLogViewSet(viewsets.ModelViewSet):
 
         retried = NotificationService.retry_failed_notifications(limit=25)
         return Response({'success': True, 'retried_count': retried})
+
+    @action(detail=False, methods=['post'], url_path='trigger-reminders')
+    def trigger_reminders(self, request):
+        """
+        Manually trigger dispatch of upcoming delivery reminders to assigned partners.
+        Can be invoked by Owner or automated task runner.
+        """
+        user = request.user
+        role = getattr(user.profile, 'role', 'customer') if hasattr(user, 'profile') else 'customer'
+        if not (user.is_staff or user.is_superuser or role == 'owner'):
+            return Response({'error': 'Unauthorized'}, status=status.HTTP_403_FORBIDDEN)
+
+        count = NotificationService.send_upcoming_delivery_reminders()
+        return Response({'success': True, 'reminders_dispatched': count})
+

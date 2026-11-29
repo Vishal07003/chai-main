@@ -6,7 +6,8 @@ from .models import (
     Company, CompanyProductPrice, Customer, CustomerProductPrice,
     Invoice, InvoiceItem, Payment, PaymentAllocation, LedgerAdjustment,
     InvoiceOrder, DraftInvoice, DraftInvoiceItem, DraftInvoiceOrder,
-    Expense, InvoiceAuditLog, CustomerCreditTransaction
+    Expense, InvoiceAuditLog, CustomerCreditTransaction,
+    CustomerDeliveryRecord, CustomerDeliveryRecordCorrection
 )
 from products.models import Product
 
@@ -299,17 +300,11 @@ class InvoiceCreateSerializer(serializers.Serializer):
         company_id = attrs.get('company_id')
         customer_id = attrs.get('customer_id')
 
-        # Strict Requirement: Every new invoice MUST have a valid registered customer_id.
-        # company_id is optional metadata and does NOT bypass the customer_id requirement.
-        if not customer_id:
-            raise serializers.ValidationError({
-                'customer_id': "A registered customer must be selected. Walk-in billing without a customer is disabled."
-            })
-
-        try:
-            Customer.objects.get(id=customer_id)
-        except Customer.DoesNotExist:
-            raise serializers.ValidationError({'customer_id': 'Selected customer does not exist.'})
+        if customer_id:
+            try:
+                Customer.objects.get(id=customer_id)
+            except Customer.DoesNotExist:
+                raise serializers.ValidationError({'customer_id': 'Selected customer does not exist.'})
 
         if company_id:
             try:
@@ -647,4 +642,36 @@ class ExpenseSerializer(serializers.ModelSerializer):
         if value is None or value <= Decimal('0.00'):
             raise serializers.ValidationError("Expense amount must be greater than zero.")
         return value
+
+
+class CustomerDeliveryRecordCorrectionSerializer(serializers.ModelSerializer):
+    corrected_by_name = serializers.CharField(source='corrected_by.username', read_only=True)
+
+    class Meta:
+        model = CustomerDeliveryRecordCorrection
+        fields = [
+            'id', 'delivery_record', 'previous_quantity', 'corrected_quantity',
+            'previous_rate', 'corrected_rate', 'previous_amount', 'corrected_amount',
+            'reason', 'corrected_by', 'corrected_by_name', 'created_at'
+        ]
+        read_only_fields = ['id', 'corrected_by', 'corrected_by_name', 'created_at']
+
+
+class CustomerDeliveryRecordSerializer(serializers.ModelSerializer):
+    customer_name = serializers.CharField(source='customer.name', read_only=True)
+    delivery_partner_name = serializers.CharField(source='delivery_partner.username', read_only=True)
+    corrections = CustomerDeliveryRecordCorrectionSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = CustomerDeliveryRecord
+        fields = [
+            'id', 'customer', 'customer_name', 'delivery', 'order', 'product',
+            'product_name', 'quantity', 'rate', 'amount', 'delivery_date',
+            'delivered_at', 'delivery_partner', 'delivery_partner_name', 'is_billed',
+            'created_at', 'updated_at', 'corrections'
+        ]
+        read_only_fields = [
+            'id', 'customer_name', 'delivery_partner_name', 'created_at', 'updated_at', 'corrections'
+        ]
+
 

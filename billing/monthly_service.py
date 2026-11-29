@@ -242,6 +242,10 @@ class MonthlyBillingService:
                     order=o,
                 )
 
+            # Mark associated CustomerDeliveryRecord rows as billed
+            from .models import CustomerDeliveryRecord
+            CustomerDeliveryRecord.objects.filter(order__in=locked_orders).update(is_billed=True)
+
             # Aggregate products across all orders
             # Product key: (product_id, unit_price, product_name)
             product_aggregates = {}

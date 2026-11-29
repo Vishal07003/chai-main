@@ -553,6 +553,64 @@ class InvoiceAuditLog(models.Model):
         return f"Audit for Invoice #{self.invoice_id} at {self.created_at} by {self.edited_by.username} (₹{self.previous_total} -> ₹{self.updated_total})"
 
 
+class CustomerDeliveryRecord(models.Model):
+    """
+    Automated Customer Delivery Ledger Record (Requirement 4 & 5):
+    - Populated automatically when a delivery is confirmed 'delivered'.
+    - Stores delivery date, order, product, confirmed delivered quantity, rate, amount, and driver.
+    - Forms the granular itemized delivery audit trail for customer ledgers and monthly billing.
+    - Prevents duplicate delivery completion records via unique (delivery, product) constraint.
+    """
+    customer = models.ForeignKey(Customer, on_delete=models.CASCADE, related_name='delivery_records')
+    delivery = models.ForeignKey('deliveries.Delivery', on_delete=models.CASCADE, related_name='customer_delivery_records')
+    order = models.ForeignKey('orders.Order', on_delete=models.CASCADE, related_name='customer_delivery_records')
+    product = models.ForeignKey('products.Product', on_delete=models.PROTECT, related_name='customer_delivery_records')
+    product_name = models.CharField(max_length=200)
+    quantity = models.PositiveIntegerField(default=1, help_text="Confirmed delivered quantity")
+    rate = models.DecimalField(max_digits=10, decimal_places=2, help_text="Applicable product unit rate")
+    amount = models.DecimalField(max_digits=10, decimal_places=2, help_text="Total billable amount (rate * quantity)")
+    delivery_date = models.DateField(default=timezone.now, db_index=True)
+    delivered_at = models.DateTimeField(default=timezone.now)
+    delivery_partner = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='delivered_customer_records')
+    is_billed = models.BooleanField(default=False, db_index=True, help_text="True if included in consolidated monthly invoice")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-delivery_date', '-delivered_at', '-id']
+        constraints = [
+            models.UniqueConstraint(fields=['delivery', 'product'], name='unique_delivery_product_record')
+        ]
+
+    def __str__(self):
+        return f"DeliveryRecord #{self.id}: {self.quantity}x {self.product_name} on {self.delivery_date} for {self.customer.name} (₹{self.amount})"
+
+
+class CustomerDeliveryRecordCorrection(models.Model):
+    """
+    Owner Audited Correction Workflow for Delivered Ledger Records (Requirement 6):
+    - Owner can correct recorded delivered quantities or rates.
+    - Strictly preserves original values, corrected values, mandatory reason, timestamp, and user audit history.
+    - Never silently overwrites historical data.
+    """
+    delivery_record = models.ForeignKey(CustomerDeliveryRecord, on_delete=models.CASCADE, related_name='corrections')
+    previous_quantity = models.PositiveIntegerField()
+    corrected_quantity = models.PositiveIntegerField()
+    previous_rate = models.DecimalField(max_digits=10, decimal_places=2)
+    corrected_rate = models.DecimalField(max_digits=10, decimal_places=2)
+    previous_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    corrected_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    reason = models.TextField(help_text="Mandatory owner explanation for correction")
+    corrected_by = models.ForeignKey(User, on_delete=models.PROTECT, related_name='delivery_record_corrections')
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"Correction on Record #{self.delivery_record_id} by {self.corrected_by.username} at {self.created_at}"
+
+
 class CustomerCreditTransaction(models.Model):
     """
     Phase 5: Immutable Customer Credit Balance & Refund Due Ledger.
@@ -586,6 +644,8 @@ class CustomerCreditTransaction(models.Model):
     def __str__(self):
         target = self.customer.name if self.customer else (self.company.name if self.company else 'N/A')
         return f"[{self.get_transaction_type_display()}] ₹{self.amount} for {target} on {self.created_at}"
+
+
 
 
 

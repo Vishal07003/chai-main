@@ -548,6 +548,38 @@ class NotificationService:
 
         transaction.on_commit(dispatch)
 
+    @classmethod
+    def on_schedule_modified_by_partner(cls, schedule, action_type: str, details: str = "", partner_user=None):
+        """
+        Notify Owner whenever an assigned delivery partner modifies a customer's delivery schedule:
+        - Slot edited / added / paused / cancelled
+        - Sent immediately via FCM & in-app push to all active owners
+        """
+        schedule_id = schedule.id
+        customer_name = getattr(schedule.customer_profile, 'name', None) or schedule.customer_user.username
+        partner_name = partner_user.get_full_name() or partner_user.username if partner_user else "Delivery Partner"
+        dedup_key = f"schedule_modified_{schedule_id}_{action_type}_{int(timezone.now().timestamp())}"
+
+        def dispatch():
+            title = f"Schedule Changed: {customer_name}"
+            body = f"{partner_name} updated delivery schedule ({action_type}): {details}" if details else f"{partner_name} updated delivery schedule ({action_type})."
+            cls.send_to_role(
+                role='owner',
+                title=title,
+                body=body,
+                data={
+                    'type': 'schedule_modified',
+                    'schedule_id': schedule_id,
+                    'customer_name': customer_name,
+                    'action': action_type,
+                    'partner_name': partner_name,
+                    'screen': 'DailyBills',
+                    'dedup_key': dedup_key,
+                }
+            )
+
+        transaction.on_commit(dispatch)
+
     # -------------------------------------------------------------
     # 5. Owner-Only Financial & Billing Domain Event Handlers
     # Strictly for Owners - Under NO circumstance dispatched to Delivery Partners
@@ -622,3 +654,66 @@ class NotificationService:
             )
 
         transaction.on_commit(dispatch)
+
+    # -------------------------------------------------------------
+    # 6. Delivery Reminder Engine (Requirement 2)
+    # -------------------------------------------------------------
+    @classmethod
+    def send_upcoming_delivery_reminders(cls) -> int:
+        """
+        Sends upcoming delivery reminders to assigned delivery partners before scheduled delivery times.
+        - Checks pending/assigned orders scheduled for today within the next 60 minutes.
+        - Prevents duplicate notifications via unique dedup_key per order and scheduled time.
+        - Respects notification permissions and registered device tokens.
+        - Returns count of dispatched reminders.
+        """
+        from orders.models import Order
+        now = timezone.now()
+        today = now.date()
+        reminded_count = 0
+
+        # Deliveries scheduled today that are not delivered or failed
+        upcoming_orders = Order.objects.filter(
+            scheduled_delivery_date=today,
+            status__in=['pending', 'confirmed', 'preparing', 'out_for_delivery']
+        ).filter(
+            delivery__isnull=False,
+            delivery__driver__isnull=False
+        ).exclude(
+            delivery__status__in=['delivered', 'failed']
+        ).select_related('delivery', 'delivery__driver', 'customer_profile')
+
+        for order in upcoming_orders:
+            delivery = order.delivery
+            driver_user = delivery.driver
+            sched_time = order.scheduled_delivery_time
+            time_str = sched_time.strftime('%I:%M %p') if sched_time else 'Upcoming'
+
+            dedup_key = f"delivery_reminder_{delivery.id}_{today.isoformat()}_{time_str}"
+            if cls._is_duplicate_event(dedup_key):
+                continue
+
+            c_name = order.customer_profile.name if order.customer_profile else (order.customer.username if order.customer else 'Customer')
+            order_num = f"ORD-{order.id:04d}"
+            address = order.delivery_address or 'Local delivery'
+
+            cls.send_to_user(
+                user=driver_user,
+                title="Upcoming Delivery Reminder ⏰",
+                body=f"Reminder: {order_num} for {c_name} is scheduled around {time_str} at {address}.",
+                data={
+                    'type': 'delivery_reminder',
+                    'delivery_id': delivery.id,
+                    'order_id': order.id,
+                    'order_number': order_num,
+                    'customer_name': c_name,
+                    'delivery_address': address,
+                    'scheduled_time': time_str,
+                    'screen': 'OrderDetails',
+                    'dedup_key': dedup_key,
+                }
+            )
+            reminded_count += 1
+
+        return reminded_count
+

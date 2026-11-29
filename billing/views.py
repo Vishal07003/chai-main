@@ -55,6 +55,8 @@ from .models import (
     DraftInvoiceOrder,
     Expense,
     InvoiceAuditLog,
+    CustomerDeliveryRecord,
+    CustomerDeliveryRecordCorrection,
 )
 from .serializers import (
     CompanySerializer,
@@ -69,6 +71,8 @@ from .serializers import (
     DraftInvoiceUpdateSerializer,
     DraftFinalizeSerializer,
     ExpenseSerializer,
+    CustomerDeliveryRecordSerializer,
+    CustomerDeliveryRecordCorrectionSerializer,
 )
 from .pdf_generator import generate_invoice_pdf, generate_payment_receipt_pdf
 from .ledger_service import LedgerService
@@ -354,6 +358,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
         response['Content-Length'] = len(pdf_bytes)
         return response
 
+
     @action(detail=True, methods=['get'], url_path='ledger-excel', renderer_classes=[PassthroughExcelRenderer])
     def ledger_excel(self, request, pk=None):
         """
@@ -463,6 +468,9 @@ class CustomerViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='collect-payment')
     def collect_payment(self, request, pk=None):
+        role = getattr(getattr(request.user, 'profile', None), 'role', None)
+        if role not in ('owner', 'staff') and not request.user.is_staff and not request.user.is_superuser:
+            raise PermissionDenied("Only owner or staff can collect customer payments.")
         customer = self.get_object()
         amount_val = request.data.get('amount') or request.data.get('amountToDeduct')
         method = request.data.get('method', 'cash').lower()
@@ -563,6 +571,9 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         return queryset
 
     def create(self, request, *args, **kwargs):
+        role = getattr(getattr(request.user, 'profile', None), 'role', None)
+        if role not in ('owner', 'staff') and not request.user.is_staff and not request.user.is_superuser:
+            raise PermissionDenied("Only owner or staff can generate invoices.")
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         invoice = serializer.save()
@@ -972,6 +983,9 @@ class DraftInvoiceViewSet(viewsets.ModelViewSet):
         return queryset
 
     def create(self, request, *args, **kwargs):
+        role = getattr(getattr(request.user, 'profile', None), 'role', None)
+        if role not in ('owner', 'staff') and not request.user.is_staff and not request.user.is_superuser:
+            raise PermissionDenied("Only owner or staff can generate invoices.")
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -1187,5 +1201,106 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
         response['Content-Disposition'] = f'inline; filename="{filename}"'
         response['Content-Length'] = len(pdf_bytes)
         return response
+
+
+class CustomerDeliveryRecordViewSet(viewsets.ModelViewSet):
+    """
+    Customer Delivery Records & Audited Correction ViewSet (Requirement 5 & 6):
+    - Owners: View all customer delivery records, filter by date/customer/partner/is_billed.
+    - Owners: Correct delivered quantities/rates via audited correction endpoint.
+    - Delivery Partners: View their own confirmed delivered records.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+    queryset = CustomerDeliveryRecord.objects.select_related(
+        'customer', 'delivery', 'order', 'product', 'delivery_partner'
+    ).prefetch_related('corrections', 'corrections__corrected_by').all().order_by('-delivery_date', '-delivered_at', '-id')
+
+    def get_serializer_class(self):
+        return CustomerDeliveryRecordSerializer
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = super().get_queryset()
+
+        is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        if not is_owner:
+            # Delivery partner can only see deliveries they fulfilled
+            qs = qs.filter(delivery_partner=user)
+
+        customer_id = self.request.query_params.get('customer')
+        if customer_id:
+            qs = qs.filter(customer_id=customer_id)
+
+        start_date = self.request.query_params.get('start_date')
+        if start_date:
+            qs = qs.filter(delivery_date__gte=start_date)
+
+        end_date = self.request.query_params.get('end_date')
+        if end_date:
+            qs = qs.filter(delivery_date__lte=end_date)
+
+        is_billed = self.request.query_params.get('is_billed')
+        if is_billed is not None:
+            qs = qs.filter(is_billed=is_billed.lower() in ('true', '1'))
+
+        return qs
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        if not is_owner:
+            raise PermissionDenied("Only owner can manually create delivery records.")
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        user = self.request.user
+        is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        if not is_owner:
+            raise PermissionDenied("Only owner can delete delivery records.")
+        instance.delete()
+
+    @action(detail=True, methods=['post'], url_path='correct')
+    def correct(self, request, pk=None):
+        """
+        Owner Audited Correction Workflow (Requirement 6):
+        POST /api/v1/billing/delivery-records/{id}/correct/
+        Body: { "quantity": 10, "rate": "20.00", "reason": "Customer corrected by owner" }
+        """
+        user = request.user
+        is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
+        if not is_owner:
+            raise PermissionDenied("Only business owners can correct delivered records.")
+
+        record = self.get_object()
+        quantity = request.data.get('quantity')
+        rate = request.data.get('rate')
+        reason = request.data.get('reason')
+
+        if quantity is None or rate is None or not reason or not str(reason).strip():
+            return Response(
+                {'detail': "quantity, rate, and a mandatory reason are required for correction."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            qty_int = int(quantity)
+            rate_dec = Decimal(str(rate))
+            from billing.delivery_ledger_service import DeliveryLedgerService
+            correction = DeliveryLedgerService.correct_delivery_record(
+                record=record,
+                new_quantity=qty_int,
+                new_rate=rate_dec,
+                reason=str(reason).strip(),
+                corrected_by_user=user,
+            )
+            return Response({
+                'success': True,
+                'message': "Delivered record corrected with audit log.",
+                'record': CustomerDeliveryRecordSerializer(record).data,
+                'correction': CustomerDeliveryRecordCorrectionSerializer(correction).data,
+            }, status=status.HTTP_200_OK)
+        except Exception as e:
+            return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
 
 

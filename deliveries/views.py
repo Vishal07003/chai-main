@@ -4,6 +4,7 @@ from rest_framework.response import Response
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from django.utils import timezone
+from django.db.models import Q
 from .models import (
     Delivery,
     DeliveryItem,
@@ -70,7 +71,11 @@ class DeliveryViewSet(viewsets.ModelViewSet):
             order_id = self.request.query_params.get('order')
             status_param = self.request.query_params.get('status')
             if driver_id:
-                queryset = queryset.filter(driver_id=driver_id)
+                # Support querying by User ID (driver_id) or DeliveryPartner ID
+                queryset = queryset.filter(
+                    Q(driver_id=driver_id) |
+                    Q(driver__partner_profile__id=driver_id)
+                )
             if order_id:
                 queryset = queryset.filter(order_id=order_id)
             if status_param:
@@ -82,7 +87,10 @@ class DeliveryViewSet(viewsets.ModelViewSet):
 
         if hasattr(user, 'profile') and user.profile.role == 'delivery':
             status_param = self.request.query_params.get('status')
-            partner_qs = queryset.filter(driver=user)
+            partner_qs = queryset.filter(
+                Q(driver=user) |
+                Q(driver__partner_profile__user=user)
+            ).distinct()
             if status_param == 'history':
                 return partner_qs.filter(status__in=['delivered', 'failed'])
             elif status_param:
@@ -144,6 +152,14 @@ class DeliveryViewSet(viewsets.ModelViewSet):
             )
             from notifications.services import NotificationService
             if new_status == 'delivered':
+                # Automatic Customer Delivery Ledger Recording (Requirement 4 & 5)
+                try:
+                    from billing.delivery_ledger_service import DeliveryLedgerService
+                    DeliveryLedgerService.record_completed_delivery(updated_delivery)
+                except Exception as e:
+                    import logging
+                    logging.getLogger(__name__).error(f"Failed to record customer delivery ledger for delivery #{updated_delivery.id}: {e}")
+
                 NotificationService.on_delivery_completed(updated_delivery)
 
         # Trigger FCM notification when driver is assigned or changed
