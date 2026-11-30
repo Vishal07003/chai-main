@@ -284,6 +284,7 @@ class InvoiceCreateSerializer(serializers.Serializer):
     discount_amount = serializers.DecimalField(
         max_digits=10, decimal_places=2, required=False, default=Decimal('0.00')
     )
+    due_date = serializers.DateField(required=False, allow_null=True)
     items = InvoiceCreateItemSerializer(many=True)
     
     # Optional upfront payment
@@ -373,6 +374,7 @@ class InvoiceCreateSerializer(serializers.Serializer):
                 customer_name=c_name,
                 customer_phone=c_phone,
                 notes=notes,
+                due_date=validated_data.get('due_date'),
                 subtotal=Decimal('0.00'),
                 grand_total=Decimal('0.00'),
             )

@@ -153,3 +153,18 @@ class RegisteredCustomerMandatoryTests(TestCase):
         self.assertEqual(res.data['customer_name'], 'Walk-in Customer')
         self.assertIsNone(res.data['customer'])
         self.assertEqual(Decimal(res.data['grand_total']), Decimal('40.00'))
+
+    def test_9_due_date_is_saved_on_new_invoice(self):
+        """9. The due date picked in the app is saved; it stays optional and must be a valid date."""
+        def create(**extra):
+            return self.client.post('/api/v1/billing/invoices/', {
+                'customer_id': self.customer.id,
+                'items': [{'product_id': self.chai.id, 'quantity': 1}],
+                **extra,
+            }, format='json')
+
+        for extra, expected in (({'due_date': '2026-12-15'}, '2026-12-15'), ({'due_date': None}, None), ({}, None)):
+            res = create(**extra)
+            self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(res.json()['due_date'], expected)
+        self.assertEqual(create(due_date='not-a-date').status_code, status.HTTP_400_BAD_REQUEST)
