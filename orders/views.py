@@ -788,10 +788,10 @@ class DailyDeliveryScheduleViewSet(viewsets.ModelViewSet):
         if not slots_data:
             raise ValidationError({'slots': 'At least one slot must be provided.'})
 
-        # Validate duplicate delivery times
-        slot_times = [s.get('delivery_time', '')[:5] for s in slots_data]
-        if len(slot_times) != len(set(slot_times)):
-            raise ValidationError({'slots': 'Duplicate delivery times for the same schedule are not allowed.'})
+        # Same product twice at the same time is invalid; several products per time are fine.
+        keys = [(s.get('delivery_time', '')[:5], s.get('product_id')) for s in slots_data]
+        if len(keys) != len(set(keys)):
+            raise ValidationError({'slots': 'Each product can be added only once per delivery time.'})
 
         from products.models import Product
         product_ids = [s.get('product_id') for s in slots_data]

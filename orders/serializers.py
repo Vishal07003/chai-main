@@ -868,12 +868,12 @@ class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
         if not items and not slots and self.instance is None:
             raise serializers.ValidationError({'items': 'At least one delivery item or slot is required.'})
 
-        # Validate unique slot delivery times if multi-slots provided
+        # Several products may share a delivery time (one order per time is generated);
+        # only the same product twice at the same time is invalid (matches the DB constraint).
         if slots:
-            slot_times = [s['delivery_time'] for s in slots]
-            slot_time_strings = [str(t)[:5] for t in slot_times]
-            if len(slot_time_strings) != len(set(slot_time_strings)):
-                raise serializers.ValidationError({'slots': 'Duplicate delivery times for the same schedule are not allowed.'})
+            keys = [(str(s['delivery_time'])[:5], s['product_id']) for s in slots]
+            if len(keys) != len(set(keys)):
+                raise serializers.ValidationError({'slots': 'Each product can be added only once per delivery time.'})
 
         return attrs
 
