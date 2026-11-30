@@ -54,7 +54,7 @@ class RoleTokenObtainPairView(TokenObtainPairView):
 class UnifiedRequestOtpView(APIView):
     """
     POST /api/v1/auth/request-otp/
-    Single common OTP request endpoint for the entire Chai Flow mobile application.
+    Single common OTP request endpoint for the entire Basant Foods mobile application.
     Identifies the registered account, verifies active status, and dispatches OTP.
     
     Request: { "phone": "9876543210" } or { "mobile_number": "9876543210" }
@@ -111,7 +111,7 @@ class UnifiedRequestOtpView(APIView):
 class UnifiedVerifyOtpView(APIView):
     """
     POST /api/v1/auth/verify-otp/
-    Single common OTP verification endpoint for the entire Chai Flow mobile application.
+    Single common OTP verification endpoint for the entire Basant Foods mobile application.
     Verifies 6-digit OTP, automatically detects actual database role (Owner vs Delivery Partner),
     and issues JWT tokens without trusting any frontend role parameter.
 

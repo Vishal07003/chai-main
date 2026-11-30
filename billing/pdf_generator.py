@@ -13,8 +13,31 @@ from reportlab.platypus import (
     Table,
     TableStyle,
     KeepTogether,
+    Image,
 )
 from reportlab.pdfgen import canvas
+
+from .india_time import india_time
+
+
+LOGO_PATH = os.path.join(os.path.dirname(__file__), 'images', 'basant-logo.png')
+
+
+def with_logo(content, width, height=20 * mm):
+    """The Basant Foods logo with content beside it. Used by every PDF. A missing file must not block a bill."""
+    if not os.path.exists(LOGO_PATH):
+        return content
+    logo_w = height * 340 / 289  # image is 340 x 289 px
+    table = Table([[Image(LOGO_PATH, width=logo_w, height=height), content]],
+                  colWidths=[logo_w + 4 * mm, width - logo_w - 4 * mm], hAlign='LEFT')
+    table.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 0),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+        ('TOPPADDING', (0, 0), (-1, -1), 0),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
+    ]))
+    return table
 
 
 class NumberedCanvas(canvas.Canvas):
@@ -51,7 +74,7 @@ class NumberedCanvas(canvas.Canvas):
         self.drawString(
             15 * mm,
             9 * mm,
-            "Chai Flow • Smart Tea Supply & Delivery Network • Thank you for your business!",
+            "Basant Foods • Thank you for your business!",
         )
 
         # Right footer: Page X of Y
@@ -80,23 +103,14 @@ def generate_invoice_pdf(invoice) -> bytes:
 
     styles = getSampleStyleSheet()
 
-    # Custom typography & styles matching Chai Flow brand theme
+    # Custom typography & styles matching Basant Foods brand theme
     brand_title_style = ParagraphStyle(
         'BrandTitle',
         parent=styles['Normal'],
         fontName='Helvetica-Bold',
         fontSize=24,
         leading=28,
-        textColor=colors.HexColor('#8C331A'),
-    )
-
-    brand_subtitle_style = ParagraphStyle(
-        'BrandSubtitle',
-        parent=styles['Normal'],
-        fontName='Helvetica',
-        fontSize=9.5,
-        leading=13,
-        textColor=colors.HexColor('#7A6A60'),
+        textColor=colors.HexColor('#0E6B2C'),
     )
 
     invoice_heading_style = ParagraphStyle(
@@ -135,7 +149,7 @@ def generate_invoice_pdf(invoice) -> bytes:
         fontName='Helvetica-Bold',
         fontSize=9.5,
         leading=13,
-        textColor=colors.HexColor('#8C331A'),
+        textColor=colors.HexColor('#0E6B2C'),
         spaceAfter=4,
     )
 
@@ -212,13 +226,11 @@ def generate_invoice_pdf(invoice) -> bytes:
     # 1. HEADER: Brand (Left) | TAX INVOICE Meta (Right)
     # ---------------------------------------------------------
     business_paragraphs = [
-        Paragraph("CHAI FLOW", brand_title_style),
-        Spacer(1, 1 * mm),
-        Paragraph("Smart Tea Supply & Delivery Network", brand_subtitle_style),
+        with_logo(Paragraph("Basant Foods", brand_title_style), 94 * mm),
     ]
 
     inv_number = invoice.invoice_number or f"INV-{invoice.id:04d}"
-    inv_date = invoice.created_at.strftime('%d %b %Y, %I:%M %p')
+    inv_date = india_time(invoice.created_at).strftime('%d %b %Y, %I:%M %p')
 
     # Determine payment status
     total_paid = Decimal(str(invoice.total_paid))
@@ -294,7 +306,7 @@ def generate_invoice_pdf(invoice) -> bytes:
     # Clean brand accent divider
     divider_table = Table([['']], colWidths=[180 * mm], rowHeights=[2])
     divider_table.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#8C331A')),
+        ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#0E6B2C')),
         ('TOPPADDING', (0, 0), (-1, -1), 0),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
         ('LEFTPADDING', (0, 0), (-1, -1), 0),
@@ -336,117 +348,15 @@ def generate_invoice_pdf(invoice) -> bytes:
     story.append(Spacer(1, 5 * mm))
 
     # ---------------------------------------------------------
-    # 3. PRODUCT & ORDER BREAKDOWN SECTION
+    # 3. DATE-WISE TABLE (item list when the bill can't be split by date)
     # ---------------------------------------------------------
-    is_monthly = getattr(invoice, 'billing_type', 'daily') == 'monthly'
-    has_invoice_orders = invoice.invoice_orders.exists()
+    from .customer_ledger_pdf import daywise_table
+    from .monthly_service import MonthlyBillingService
+    daywise = MonthlyBillingService.get_invoice_daywise(invoice)
 
-    if is_monthly and has_invoice_orders:
-        from .monthly_service import MonthlyBillingService
-        breakdown = MonthlyBillingService.get_monthly_invoice_breakdown(invoice)
-
-        # Date-wise breakdown table: Date & Order / Description (86mm), Rate (26mm), Qty (20mm), Total (36mm)
-        # Sr / Col 1 (12mm)
-        items_data = [[
-            Paragraph("Date / Order", table_header_style),
-            Paragraph("Product Description", table_header_style),
-            Paragraph("Rate (Rs.)", table_header_right_style),
-            Paragraph("Qty", table_header_center_style),
-            Paragraph("Amount (Rs.)", table_header_right_style),
-        ]]
-
-        t_style = [
-            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#8C331A')),
-            ('ALIGN', (2, 1), (2, -1), 'RIGHT'),
-            ('ALIGN', (3, 0), (3, -1), 'CENTER'),
-            ('ALIGN', (4, 1), (4, -1), 'RIGHT'),
-            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('TOPPADDING', (0, 0), (-1, -1), 4.5),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 4.5),
-            ('LEFTPADDING', (0, 0), (-1, -1), 6),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 6),
-            ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#EFEAE4')),
-        ]
-
-        subtotal_row_style = ParagraphStyle(
-            'SubRowStyle',
-            parent=styles['Normal'],
-            fontName='Helvetica-Bold',
-            fontSize=9,
-            leading=12,
-            textColor=colors.HexColor('#8C331A'),
-        )
-        subtotal_row_right_style = ParagraphStyle(
-            'SubRowRightStyle',
-            parent=subtotal_row_style,
-            alignment=2,
-        )
-        date_header_style = ParagraphStyle(
-            'DateHeadStyle',
-            parent=styles['Normal'],
-            fontName='Helvetica-Bold',
-            fontSize=9,
-            leading=12,
-            textColor=colors.HexColor('#2A2421'),
-        )
-        order_tag_style = ParagraphStyle(
-            'OrderTagStyle',
-            parent=styles['Normal'],
-            fontName='Helvetica-Bold',
-            fontSize=8.5,
-            leading=11,
-            textColor=colors.HexColor('#6B7280'),
-        )
-
-        for date_block in breakdown['dates']:
-            # Section header for delivery date
-            date_label = date_block['date_str']
-            items_data.append([
-                Paragraph(f"<b>{date_label}</b>", date_header_style),
-                Paragraph("", table_cell_style),
-                Paragraph("", table_cell_style),
-                Paragraph("", table_cell_style),
-                Paragraph("", table_cell_style),
-            ])
-            date_row_idx = len(items_data) - 1
-            t_style.append(('BACKGROUND', (0, date_row_idx), (-1, date_row_idx), colors.HexColor('#FDF2EC')))
-            t_style.append(('SPAN', (0, date_row_idx), (-1, date_row_idx)))
-
-            for ord_data in date_block['orders']:
-                order_lbl = f"{ord_data['order_number']}"
-                if ord_data.get('time_str'):
-                    order_lbl += f" ({ord_data['time_str']})"
-
-                first_item = True
-                for itm in ord_data['items']:
-                    items_data.append([
-                        Paragraph(order_lbl if first_item else "", order_tag_style),
-                        Paragraph(itm['product_name'], table_cell_style),
-                        Paragraph(f"{itm['unit_price']:.2f}", table_cell_right_style),
-                        Paragraph(str(itm['quantity']), table_cell_center_style),
-                        Paragraph(f"{itm['line_amount']:.2f}", table_cell_right_style),
-                    ])
-                    first_item = False
-
-            # Daily Subtotal row
-            items_data.append([
-                Paragraph(f"Daily Total ({date_label})", subtotal_row_style),
-                Paragraph("", subtotal_row_style),
-                Paragraph("", subtotal_row_style),
-                Paragraph(f"{date_block['daily_total_quantity']}", table_header_center_style),
-                Paragraph(f"Rs. {date_block['daily_subtotal']:.2f}", subtotal_row_right_style),
-            ])
-            sub_row_idx = len(items_data) - 1
-            t_style.append(('SPAN', (0, sub_row_idx), (2, sub_row_idx)))
-            t_style.append(('BACKGROUND', (0, sub_row_idx), (-1, sub_row_idx), colors.HexColor('#FAF5F0')))
-
-        items_table = Table(
-            items_data,
-            colWidths=[36 * mm, 62 * mm, 26 * mm, 18 * mm, 38 * mm],
-            repeatRows=1,
-        )
-        items_table.setStyle(TableStyle(t_style))
-        story.append(items_table)
+    if daywise:
+        # Date | product quantities | Total ₹ (same table as the customer statement)
+        story.append(daywise_table(daywise, doc.width, header_color='#0E6B2C', total_color='#E8F3E5'))
         story.append(Spacer(1, 4 * mm))
 
     else:
@@ -486,7 +396,7 @@ def generate_invoice_pdf(invoice) -> bytes:
         )
 
         t_style = [
-            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#8C331A')),
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#0E6B2C')),
             ('ALIGN', (0, 0), (0, -1), 'CENTER'),
             ('ALIGN', (2, 1), (2, -1), 'RIGHT'),
             ('ALIGN', (3, 0), (3, -1), 'CENTER'),
@@ -543,7 +453,7 @@ def generate_invoice_pdf(invoice) -> bytes:
         fontName='Helvetica-Bold',
         fontSize=11,
         leading=15,
-        textColor=colors.HexColor('#8C331A'),
+        textColor=colors.HexColor('#0E6B2C'),
     )
 
     grand_total_value_style = ParagraphStyle(
@@ -553,7 +463,7 @@ def generate_invoice_pdf(invoice) -> bytes:
         fontSize=12,
         leading=16,
         alignment=2,
-        textColor=colors.HexColor('#8C331A'),
+        textColor=colors.HexColor('#0E6B2C'),
     )
 
     remaining_due_color = '#DC2626' if pending_amount > Decimal('0.00') else '#059669'
@@ -615,7 +525,7 @@ def generate_invoice_pdf(invoice) -> bytes:
     )
 
     # Place notes on the left and summary table on the right
-    notes_text = invoice.notes or "Thank you for partnering with Chai Flow! Freshly brewed and delivered with care."
+    notes_text = invoice.notes or "Thank you for choosing Basant Foods!"
     notes_paragraphs = [
         Paragraph("NOTES & TERMS", section_header_style),
         Spacer(1, 1 * mm),
@@ -708,7 +618,7 @@ def generate_payment_receipt_pdf(payment) -> bytes:
     """
     Generate professional branded A4 PDF Payment Receipt for an individual Payment.
     Brand:
-      - Primary: #8C331A
+      - Primary: #0E6B2C
       - Background: #FFFFFF / #FAF8F5
       - Success: #16865B
     Includes:
@@ -730,7 +640,7 @@ def generate_payment_receipt_pdf(payment) -> bytes:
         bottomMargin=20 * mm,
     )
 
-    PRIMARY = colors.HexColor("#8C331A")
+    PRIMARY = colors.HexColor("#0E6B2C")
     SUCCESS = colors.HexColor("#16865B")
     NEUTRAL_DARK = colors.HexColor("#2C201A")
     NEUTRAL_MUTED = colors.HexColor("#6B5E55")
@@ -863,12 +773,10 @@ def generate_payment_receipt_pdf(payment) -> bytes:
     # 1. Top Header Bar
     sym = _RECEIPT_CURRENCY_SYMBOL
     receipt_no = f"RCT-{payment.id:06d}"
-    formatted_date = payment.received_at.strftime("%d %b %Y, %I:%M %p")
+    formatted_date = india_time(payment.received_at).strftime("%d %b %Y, %I:%M %p")
 
     header_left = [
-        Paragraph("<b>CHAI FLOW</b>", brand_style),
-        Spacer(1, 1 * mm),
-        Paragraph("Smart Tea Supply & Delivery Network", ParagraphStyle('Tag', parent=styles['Normal'], fontName=_RECEIPT_FONT_NAME, fontSize=9, textColor=NEUTRAL_MUTED)),
+        with_logo(Paragraph("<b>Basant Foods</b>", brand_style), 96 * mm),
     ]
     header_right = [
         Paragraph("PAYMENT RECEIPT", title_style),
@@ -956,8 +864,8 @@ def generate_payment_receipt_pdf(payment) -> bytes:
         for idx, alloc in enumerate(allocations, 1):
             inv = alloc.invoice
             inv_ref = inv.invoice_number or f"INV-{inv.id}"
-            inv_date = inv.created_at.strftime("%d %b %Y") if inv.created_at else "-"
-            alloc_date = alloc.allocated_at.strftime("%d %b %Y") if hasattr(alloc, 'allocated_at') and alloc.allocated_at else "-"
+            inv_date = india_time(inv.created_at).strftime("%d %b %Y") if inv.created_at else "-"
+            alloc_date = india_time(alloc.allocated_at).strftime("%d %b %Y") if hasattr(alloc, 'allocated_at') and alloc.allocated_at else "-"
             alloc_rows.append([
                 Paragraph(f"Invoice Allocation #{idx}", table_cell_style),
                 Paragraph(f"<b>{inv_ref}</b> (Bill Date: {inv_date})", table_cell_style),
@@ -968,7 +876,7 @@ def generate_payment_receipt_pdf(payment) -> bytes:
         # Direct invoice payment without explicit allocation record
         inv = payment.invoice
         inv_ref = inv.invoice_number or f"INV-{inv.id}"
-        inv_date = inv.created_at.strftime("%d %b %Y") if inv.created_at else "-"
+        inv_date = india_time(inv.created_at).strftime("%d %b %Y") if inv.created_at else "-"
         alloc_rows.append([
             Paragraph("Direct Invoice Settlement", table_cell_style),
             Paragraph(f"<b>{inv_ref}</b> (Bill Date: {inv_date})", table_cell_style),
@@ -1027,8 +935,8 @@ def generate_payment_receipt_pdf(payment) -> bytes:
     status_box = [
         Paragraph("RECEIPT VERIFICATION", meta_label_style),
         Spacer(1, 1 * mm),
-        Paragraph("This receipt was digitally generated by Chai Flow.", notes_style),
-        Paragraph(f"Generated at: {payment.received_at.strftime('%d %b %Y, %I:%M:%S %p')}", notes_style),
+        Paragraph("This receipt was digitally generated by Basant Foods.", notes_style),
+        Paragraph(f"Generated at: {india_time(payment.received_at).strftime('%d %b %Y, %I:%M:%S %p')}", notes_style),
         Paragraph("No physical signature is required.", notes_style),
     ]
 

@@ -70,7 +70,7 @@ class NotificationTests(TestCase):
         """NotificationService dispatches SMS notifications via backend provider and logs delivery."""
         res = NotificationService.send_sms(
             phone='9555444333',
-            message='ChaiFlow: You have an urgent delivery assignment.',
+            message='Basant Foods: You have an urgent delivery assignment.',
             recipient=self.driver,
             target_role='delivery',
         )

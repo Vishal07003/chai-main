@@ -1,4 +1,4 @@
-# Chai Flow Backend (Django REST Framework)
+# Basant Foods Backend (Django REST Framework)
 
 This backend serves the **Chai-Flow-app** (React Native / Expo frontend).
 

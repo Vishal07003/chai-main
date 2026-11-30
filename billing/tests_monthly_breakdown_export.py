@@ -1,6 +1,6 @@
 from decimal import Decimal
 import calendar
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone as dt_timezone
 import openpyxl
 from io import BytesIO
 from django.test import TestCase
@@ -72,7 +72,7 @@ class MonthlyBreakdownAndExportTests(TestCase):
             name='Acme Corp',
             phone='+919876543210',
             address='Cyber City, Tower 1',
-            billing_cycle_day=10  # Cycle: Nov 10 to Dec 9
+            billing_cycle_day=10  # ignored: bills cover the calendar month
         )
 
     def _create_order_with_delivery(self, customer: Customer, delivery_date: date, delivery_time: time, items: list) -> Order:
@@ -252,7 +252,7 @@ class MonthlyBreakdownAndExportTests(TestCase):
         resp = self.client.get(f'/api/v1/billing/invoices/{inv.id}/excel/')
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertIn('spreadsheetml.sheet', resp['Content-Type'])
-        self.assertIn('ChaiFlow_Monthly_', resp['Content-Disposition'])
+        self.assertIn('BasantFoods_Monthly_', resp['Content-Disposition'])
 
     def test_5_payment_status_partial_and_full(self):
         """Verify breakdown accurately reflects payments and payment status."""
@@ -313,3 +313,81 @@ class MonthlyBreakdownAndExportTests(TestCase):
         self.assertEqual(b3['payment_status'], 'Paid')
         self.assertEqual(b3['total_paid'], Decimal('200.00'))
         self.assertEqual(b3['pending_amount'], Decimal('0.00'))
+
+    def _two_day_invoice(self):
+        self._create_order_with_delivery(self.customer, date(2026, 11, 1), time(9, 0), [
+            (self.chai, 5, Decimal('20.00')), (self.coffee, 2, Decimal('30.00'))])
+        self._create_order_with_delivery(self.customer, date(2026, 11, 30), time(9, 0), [(self.chai, 3, Decimal('20.00'))])
+        return MonthlyBillingService.generate_customer_monthly_invoice(
+            customer=self.customer, year=2026, month=11, owner_user=self.owner)
+
+    def test_6_daywise_table_matches_bill(self):
+        """Monthly bill: one row per date, adds up to the bill, and is returned by the API."""
+        inv = self._two_day_invoice()
+        daywise = MonthlyBillingService.get_invoice_daywise(inv)
+        self.assertEqual(daywise['products'], [self.chai.name, self.coffee.name])
+        self.assertEqual(daywise['rows'], [
+            (date(2026, 11, 1), [5, 2], Decimal('160.00')),
+            (date(2026, 11, 30), [3, 0], Decimal('60.00')),
+        ])
+        self.assertEqual(daywise['totals'], ([8, 2], inv.subtotal))
+
+        data = self.client.get(f'/api/v1/billing/invoices/{inv.id}/breakdown/').json()['daywise']
+        self.assertEqual(data['rows'][0][:2], ['2026-11-01', [5, 2]])
+        self.assertEqual(Decimal(str(data['totals'][1])), inv.subtotal)
+
+    def test_7_edited_multi_date_bill_has_no_daywise_table(self):
+        """After an edit the old per-day numbers no longer match the bill, so they must not be shown."""
+        inv = self._two_day_invoice()
+        resp = self.client.patch(f'/api/v1/billing/invoices/{inv.id}/edit_bill/', {
+            'reason': 'Wrong quantity',
+            'items': [{'product_id': self.chai.id, 'unit_price': '20.00', 'quantity': 4}],
+        }, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        inv = Invoice.objects.get(id=inv.id)
+        self.assertIsNone(MonthlyBillingService.get_invoice_daywise(inv))
+        self.assertTrue(generate_invoice_pdf(inv).startswith(b'%PDF-'))  # falls back to the item list
+
+    def test_8_counter_bill_is_one_row_on_its_india_date(self):
+        """A bill with no orders shows its items on the bill date in India time."""
+        inv = Invoice.objects.create(
+            invoice_number='INV-COUNTER-1', customer=self.customer, customer_name='Acme Corp',
+            subtotal=Decimal('70.00'), grand_total=Decimal('70.00'))
+        for name, amount in (('Samosa', '30.00'), ('Bun & Butter <new>', '40.00')):  # no product, unsafe PDF text
+            InvoiceItem.objects.create(invoice=inv, product_name=name, unit_price=Decimal(amount),
+                                       quantity=1, total_price=Decimal(amount))
+        # 23:45 UTC on 31 Oct = 05:15 on 1 Nov in India
+        Invoice.objects.filter(id=inv.id).update(created_at=datetime(2026, 10, 31, 23, 45, tzinfo=dt_timezone.utc))
+        inv.refresh_from_db()
+        daywise = MonthlyBillingService.get_invoice_daywise(inv)
+        self.assertEqual(daywise['rows'], [(date(2026, 11, 1), [1, 1], Decimal('70.00'))])
+        self.assertTrue(generate_invoice_pdf(inv).startswith(b'%PDF-'))
+
+    def test_9_printed_dates_use_india_time(self):
+        """Breakdown, receipt name and statement show India dates and times, not server UTC."""
+        utc = datetime(2026, 11, 1, 23, 45, tzinfo=dt_timezone.utc)  # 05:15 on 2 Nov in India
+        order = self._create_order_with_delivery(self.customer, date(2026, 11, 1), time(9, 0), [(self.chai, 5, Decimal('20.00'))])
+        Order.objects.filter(id=order.id).update(
+            scheduled_delivery_date=None, scheduled_delivery_time=None, created_at=utc)
+        Delivery.objects.filter(order=order).update(delivered_time=utc)
+        inv = MonthlyBillingService.generate_customer_monthly_invoice(
+            customer=self.customer, year=2026, month=11, owner_user=self.owner)
+        Invoice.objects.filter(id=inv.id).update(created_at=utc)
+
+        block = MonthlyBillingService.get_monthly_invoice_breakdown(inv)['dates'][0]
+        self.assertEqual((block['date'], block['orders'][0]['time_str']), (date(2026, 11, 2), '05:15 AM'))
+
+        pay = Payment.objects.create(customer=self.customer, invoice=inv, amount=Decimal('50.00'), method='cash')
+        Payment.objects.filter(id=pay.id).update(received_at=utc)
+        resp = self.client.get(f'/api/v1/billing/payments/{pay.id}/receipt/')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertIn('2026-11-02', resp['Content-Disposition'])
+
+        def statement(day):
+            resp = self.client.get(f'/api/v1/customers/{self.customer.id}/ledger-excel/',
+                                   {'start_date': day, 'end_date': day})
+            wb = openpyxl.load_workbook(BytesIO(resp.content))
+            return wb.worksheets[1]['A4'].value, wb['Payments & Collections']['A4'].value
+
+        self.assertEqual(statement('2026-11-02'), ('2026-11-02', '2026-11-02 05:15'))
+        self.assertNotIn('2026-11-02 05:15', statement('2026-11-01'))

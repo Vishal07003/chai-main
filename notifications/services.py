@@ -497,7 +497,7 @@ class NotificationService:
             if driver_phone:
                 cls.send_sms(
                     phone=driver_phone,
-                    message=f"ChaiFlow: Assigned {order_num} for {cust_name}. Deliver to {address}.",
+                    message=f"Basant Foods: Assigned {order_num} for {cust_name}. Deliver to {address}.",
                     recipient=driver_user,
                     target_role='delivery',
                 )

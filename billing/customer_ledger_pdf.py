@@ -2,6 +2,7 @@ import os
 from io import BytesIO
 from decimal import Decimal
 from datetime import datetime
+from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
 from reportlab.lib import colors
@@ -17,7 +18,8 @@ from reportlab.platypus import (
     KeepTogether,
 )
 from reportlab.pdfgen import canvas
-from .pdf_generator import NumberedCanvas
+from .india_time import india_time
+from .pdf_generator import NumberedCanvas, with_logo
 
 FONTS_DIR = os.path.join(os.path.dirname(__file__), 'fonts')
 FONT, FONT_BOLD = 'Helvetica', 'Helvetica-Bold'
@@ -71,12 +73,52 @@ def build_daywise(records, max_columns=6):
     return {'products': columns, 'rows': rows, 'totals': totals}
 
 
+def daywise_table(daywise, width, header_color='#0E6B2C', total_color='#E8F3E5'):
+    """PDF table for build_daywise() output. Shared by the customer statement and the bill."""
+    _register_fonts()
+    base = getSampleStyleSheet()['Normal']
+
+    def style(name, font=FONT, color='#1F2937', align=0):
+        return ParagraphStyle(name, parent=base, fontName=font, fontSize=8.5, leading=11,
+                              textColor=colors.HexColor(color), alignment=align)
+
+    cell, bold = style('DayCell'), style('DayBold', FONT_BOLD)
+    num, num_bold = style('DayNum', align=2), style('DayNumBold', FONT_BOLD, align=2)
+    hdr, hdr_num = style('DayHdr', FONT_BOLD, '#FFFFFF'), style('DayHdrNum', FONT_BOLD, '#FFFFFF', 2)
+
+    n = len(daywise['products'])
+    date_w, total_w = 24 * mm, 26 * mm
+    qty_w = (width - date_w - total_w) / max(n, 1)
+    rows = [[Paragraph('Date', hdr)]
+            + [Paragraph(escape(name), hdr_num) for name in daywise['products']]
+            + [Paragraph('Total ₹', hdr_num)]]
+    for day, qtys, amount in daywise['rows']:
+        rows.append([Paragraph(f"{day.day}/{day.month}/{day.year}", cell)]
+                    + [Paragraph(str(q) if q else '–', num) for q in qtys]
+                    + [Paragraph(f"{amount:,.2f}", num_bold)])
+    t_qtys, t_amount = daywise['totals']
+    rows.append([Paragraph('Total', bold)]
+                + [Paragraph(str(q), num_bold) for q in t_qtys]
+                + [Paragraph(f"₹{t_amount:,.2f}", num_bold)])
+    table = Table(rows, colWidths=[date_w] + [qty_w] * n + [total_w], repeatRows=1)
+    table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor(header_color)),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -2), [colors.white, colors.HexColor('#F9FAFB')]),
+        ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor(total_color)),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#E5E7EB')),
+        ('TOPPADDING', (0, 0), (-1, -1), 1.6 * mm),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 1.6 * mm),
+    ]))
+    return table
+
+
 def generate_customer_ledger_pdf(customer, period_data: dict) -> bytes:
     """
     Renders professional, formatted A4 PDF for a Customer's Ledger Statement.
     Includes:
       - Customer details (name, phone, address)
-      - Billing period date range & cycle day
+      - Billing period date range
       - Invoices table with dates, items, amounts, paid, remaining balance, status
       - Payments table with received date, method, amount, reference number, reversals
       - Credit balance & refund due summary
@@ -157,8 +199,10 @@ def generate_customer_ledger_pdf(customer, period_data: dict) -> bytes:
     generated_date_str = datetime.now(ZoneInfo('Asia/Kolkata')).strftime('%d %b %Y, %I:%M %p')  # India time, not server UTC
 
     header_left = [
-        Paragraph("Basant Foods", brand_title_style),
-        Paragraph("Customer statement", brand_subtitle_style),
+        with_logo([
+            Paragraph("Basant Foods", brand_title_style),
+            Paragraph("Customer statement", brand_subtitle_style),
+        ], 96 * mm),
         Spacer(1, 2 * mm),
         Paragraph(f"<b>Customer:</b> {customer.name}", cell_style),
         Paragraph(f"<b>Phone:</b> {customer.phone or 'N/A'}", cell_style),
@@ -169,7 +213,6 @@ def generate_customer_ledger_pdf(customer, period_data: dict) -> bytes:
         Paragraph("<b>STATEMENT</b>", ParagraphStyle('DocTitle', parent=styles['Normal'], fontName=FONT_BOLD, fontSize=13, alignment=2, textColor=colors.HexColor('#0E6B2C'))),
         Paragraph(f"Period: <b>{period_label}</b>", ParagraphStyle('R1', parent=styles['Normal'], fontName=FONT, fontSize=9, alignment=2, textColor=colors.HexColor('#1F2937'))),
         Paragraph(f"Generated: {generated_date_str}", ParagraphStyle('R2', parent=styles['Normal'], fontName=FONT, fontSize=8, alignment=2, textColor=colors.HexColor('#6B7280'))),
-        Paragraph(f"Billing Cycle Day: {getattr(customer, 'billing_cycle_day', 1)}", ParagraphStyle('R3', parent=styles['Normal'], fontName=FONT, fontSize=8, alignment=2, textColor=colors.HexColor('#6B7280'))),
     ]
 
     header_table = Table(
@@ -232,33 +275,7 @@ def generate_customer_ledger_pdf(customer, period_data: dict) -> bytes:
     if daywise:
         story.append(Paragraph("Deliveries by date", sec_heading_style))
         story.append(Spacer(1, 2 * mm))
-        n = len(daywise['products'])
-        date_w, total_w = 24 * mm, 26 * mm
-        qty_w = (doc.width - date_w - total_w) / max(n, 1)
-        num_style = ParagraphStyle('DayNum', parent=cell_style, alignment=2)
-        num_bold = ParagraphStyle('DayNumBold', parent=cell_bold_style, alignment=2)
-        rows = [[Paragraph('Date', cell_hdr_style)]
-                + [Paragraph(name, ParagraphStyle('DayHdr', parent=cell_hdr_style, alignment=2)) for name in daywise['products']]
-                + [Paragraph('Total ₹', ParagraphStyle('DayHdrT', parent=cell_hdr_style, alignment=2))]]
-        for day, qtys, amount in daywise['rows']:
-            rows.append([Paragraph(f"{day.day}/{day.month}/{day.year}", cell_style)]
-                        + [Paragraph(str(q) if q else '–', num_style) for q in qtys]
-                        + [Paragraph(f"{amount:,.2f}", num_bold)])
-        t_qtys, t_amount = daywise['totals']
-        rows.append([Paragraph('Total', cell_bold_style)]
-                    + [Paragraph(str(q), num_bold) for q in t_qtys]
-                    + [Paragraph(f"₹{t_amount:,.2f}", num_bold)])
-        day_table = Table(rows, colWidths=[date_w] + [qty_w] * n + [total_w], repeatRows=1)
-        day_table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#0E6B2C')),
-            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('ROWBACKGROUNDS', (0, 1), (-1, -2), [colors.white, colors.HexColor('#F9FAFB')]),
-            ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor('#E8F3E5')),
-            ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#E5E7EB')),
-            ('TOPPADDING', (0, 0), (-1, -1), 1.6 * mm),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 1.6 * mm),
-        ]))
-        story.append(day_table)
+        story.append(daywise_table(daywise, doc.width))
         story.append(Spacer(1, 5 * mm))
 
     # 3. Invoices Section
@@ -275,7 +292,7 @@ def generate_customer_ledger_pdf(customer, period_data: dict) -> bytes:
         inv_rows = [[Paragraph(h, cell_hdr_style) for h in inv_headers]]
 
         for inv in invoices:
-            dt_str = inv.get('date', '')
+            dt_str = india_time(inv['created_at']).strftime('%Y-%m-%d') if inv.get('created_at') else ''
             inv_no = inv.get('invoice_number', f"INV-{inv.get('invoice_id', '')}")
             b_type = (inv.get('billing_type') or 'daily').capitalize()
             tot = f"₹{inv.get('total_bill', '0.00')}"
@@ -321,7 +338,7 @@ def generate_customer_ledger_pdf(customer, period_data: dict) -> bytes:
         pm_rows = [[Paragraph(h, cell_hdr_style) for h in pm_headers]]
 
         for p in payments:
-            d_time = p.get('received_at', '')[:16].replace('T', ' ')
+            d_time = india_time(p['received_at']).strftime('%Y-%m-%d %H:%M') if p.get('received_at') else ''
             pid = f"PAY-{p.get('payment_id', '')}"
             mth = (p.get('method') or 'cash').upper()
             amt = f"₹{p.get('amount', '0.00')}"

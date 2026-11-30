@@ -6,7 +6,7 @@ from accounts.otp_service import OtpProviderService
 
 
 class Command(BaseCommand):
-    help = "Securely provisions the initial Chai Flow Owner/Administrator account for unified mobile OTP authentication."
+    help = "Securely provisions the initial Basant Foods Owner/Administrator account for unified mobile OTP authentication."
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -21,7 +21,7 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        self.stdout.write(self.style.MIGRATE_HEADING("=== Chai Flow - Provision Initial Owner Account ==="))
+        self.stdout.write(self.style.MIGRATE_HEADING("=== Basant Foods - Provision Initial Owner Account ==="))
 
         # 1. Check whether an Owner account already exists in the database
         existing_owner = UserProfile.objects.filter(role='owner').select_related('user').first()

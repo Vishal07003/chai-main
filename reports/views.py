@@ -172,9 +172,9 @@ class ReportExportPdfView(BaseReportView):
             period_slug = f"{filter_type}_{range_info['from_date']}"
 
         if report_type in ['unified', 'business-report']:
-            filename = f"ChaiFlow_Business_Report_{period_slug}.pdf"
+            filename = f"BasantFoods_Business_Report_{period_slug}.pdf"
         else:
-            filename = f"ChaiFlow_Report_{report_type}_{range_info['from_date']}.pdf"
+            filename = f"BasantFoods_Report_{report_type}_{range_info['from_date']}.pdf"
 
         response = HttpResponse(pdf_bytes, content_type='application/pdf')
         response['Content-Disposition'] = f'attachment; filename="{filename}"'
@@ -225,9 +225,9 @@ class ReportExportExcelView(BaseReportView):
             period_slug = f"{filter_type}_{range_info['from_date']}"
 
         if report_type in ['unified', 'business-report']:
-            filename = f"ChaiFlow_Business_Report_{period_slug}.xlsx"
+            filename = f"BasantFoods_Business_Report_{period_slug}.xlsx"
         else:
-            filename = f"ChaiFlow_Report_{report_type}_{range_info['from_date']}.xlsx"
+            filename = f"BasantFoods_Report_{report_type}_{range_info['from_date']}.xlsx"
 
         response = HttpResponse(excel_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         response['Content-Disposition'] = f'attachment; filename="{filename}"'

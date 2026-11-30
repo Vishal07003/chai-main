@@ -4,6 +4,8 @@ import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
+from .india_time import india_time
+
 
 def generate_customer_ledger_excel(customer, period_data: dict) -> bytes:
     """
@@ -16,12 +18,12 @@ def generate_customer_ledger_excel(customer, period_data: dict) -> bytes:
     wb = openpyxl.Workbook()
 
     # Themes
-    brand_fill = PatternFill(start_color="8C331A", end_color="8C331A", fill_type="solid")
+    brand_fill = PatternFill(start_color="0E6B2C", end_color="0E6B2C", fill_type="solid")
     brand_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    title_font = Font(name="Calibri", size=14, bold=True, color="8C331A")
+    title_font = Font(name="Calibri", size=14, bold=True, color="0E6B2C")
     sub_title_font = Font(name="Calibri", size=10, italic=True, color="554A42")
-    header_fill = PatternFill(start_color="FDF2EC", end_color="FDF2EC", fill_type="solid")
-    header_font = Font(name="Calibri", size=11, bold=True, color="8C331A")
+    header_fill = PatternFill(start_color="E8F3E5", end_color="E8F3E5", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="0E6B2C")
     bold_font = Font(name="Calibri", size=10, bold=True, color="2C201A")
     regular_font = Font(name="Calibri", size=10, color="2C201A")
 
@@ -38,7 +40,7 @@ def generate_customer_ledger_excel(customer, period_data: dict) -> bytes:
     ws1 = wb.active
     ws1.title = "Ledger Summary"
 
-    ws1['A1'] = "Chai Flow — Customer Ledger Statement"
+    ws1['A1'] = "Basant Foods — Customer Ledger Statement"
     ws1['A1'].font = title_font
 
     period_lbl = period_data.get('period_label', 'Billing Period')
@@ -85,7 +87,7 @@ def generate_customer_ledger_excel(customer, period_data: dict) -> bytes:
 
     cur_row = 4
     for inv in period_data.get('invoices', []):
-        ws2.cell(row=cur_row, column=1, value=inv.get('date', '')).alignment = Alignment(horizontal='center')
+        ws2.cell(row=cur_row, column=1, value=india_time(inv['created_at']).strftime('%Y-%m-%d') if inv.get('created_at') else '').alignment = Alignment(horizontal='center')
         ws2.cell(row=cur_row, column=2, value=inv.get('invoice_number', '')).alignment = Alignment(horizontal='center')
         ws2.cell(row=cur_row, column=3, value=(inv.get('billing_type') or 'daily').capitalize()).alignment = Alignment(horizontal='center')
 
@@ -118,7 +120,7 @@ def generate_customer_ledger_excel(customer, period_data: dict) -> bytes:
 
     cur_row = 4
     for p in period_data.get('payments', []):
-        d_time = p.get('received_at', '')[:16].replace('T', ' ')
+        d_time = india_time(p['received_at']).strftime('%Y-%m-%d %H:%M') if p.get('received_at') else ''
         ws3.cell(row=cur_row, column=1, value=d_time).alignment = Alignment(horizontal='center')
         ws3.cell(row=cur_row, column=2, value=f"PAY-{p.get('payment_id', '')}").alignment = Alignment(horizontal='center')
         ws3.cell(row=cur_row, column=3, value=(p.get('method') or 'cash').upper()).alignment = Alignment(horizontal='center')

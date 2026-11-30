@@ -8,15 +8,15 @@ from .utils import KOLKATA_TZ
 
 def generate_report_excel(report_type: str, data: dict) -> bytes:
     """
-    Renders professional, formatted Excel (.xlsx) workbook for any Chai Flow report
+    Renders professional, formatted Excel (.xlsx) workbook for any Basant Foods report
     or multi-sheet Unified Business Report (Phase R5).
     """
     normalized_type = report_type.lower().replace('_', '-')
 
     # Style definitions
-    header_fill = PatternFill(start_color="8C331A", end_color="8C331A", fill_type="solid")
+    header_fill = PatternFill(start_color="0E6B2C", end_color="0E6B2C", fill_type="solid")
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    title_font = Font(name="Calibri", size=14, bold=True, color="8C331A")
+    title_font = Font(name="Calibri", size=14, bold=True, color="0E6B2C")
     meta_font = Font(name="Calibri", size=10, italic=True, color="554A42")
     summary_fill = PatternFill(start_color="FAF6F2", end_color="FAF6F2", fill_type="solid")
     summary_bold = Font(name="Calibri", size=10, bold=True, color="2C201A")
@@ -38,7 +38,7 @@ def generate_report_excel(report_type: str, data: dict) -> bytes:
 
         def add_sheet_with_table(sheet_title, report_title, headers, rows):
             ws = wb.create_sheet(title=sheet_title[:31])
-            ws['A1'] = f"Chai Flow — {report_title}"
+            ws['A1'] = f"Basant Foods — {report_title}"
             ws['A1'].font = title_font
             ws['A2'] = f"Period: {date_label}  |  Generated At: {now_str}"
             ws['A2'].font = meta_font
@@ -70,7 +70,7 @@ def generate_report_excel(report_type: str, data: dict) -> bytes:
 
         # 1. Summary Worksheet
         ws_sum = wb.create_sheet(title="Summary")
-        ws_sum['A1'] = "Chai Flow — Business Summary & Executive KPIs"
+        ws_sum['A1'] = "Basant Foods — Business Summary & Executive KPIs"
         ws_sum['A1'].font = title_font
         ws_sum['A2'] = f"Period: {date_label}  |  Generated At: {now_str}"
         ws_sum['A2'].font = meta_font
@@ -211,9 +211,9 @@ def generate_report_excel(report_type: str, data: dict) -> bytes:
     ws.title = f"{report_type.replace('_', ' ').replace('-', ' ').title()[:30]}"
 
     # Color definitions
-    header_fill = PatternFill(start_color="8C331A", end_color="8C331A", fill_type="solid")
+    header_fill = PatternFill(start_color="0E6B2C", end_color="0E6B2C", fill_type="solid")
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    title_font = Font(name="Calibri", size=14, bold=True, color="8C331A")
+    title_font = Font(name="Calibri", size=14, bold=True, color="0E6B2C")
     meta_font = Font(name="Calibri", size=10, italic=True, color="554A42")
     summary_fill = PatternFill(start_color="FAF6F2", end_color="FAF6F2", fill_type="solid")
     summary_bold = Font(name="Calibri", size=10, bold=True, color="2C201A")
@@ -225,7 +225,7 @@ def generate_report_excel(report_type: str, data: dict) -> bytes:
     )
 
     # 1. Title & Meta
-    report_title = f"Chai Flow — {report_type.replace('_', ' ').replace('-', ' ').title()} Report"
+    report_title = f"Basant Foods — {report_type.replace('_', ' ').replace('-', ' ').title()} Report"
     date_label = data.get('date_filter', {}).get('label', '')
     now_str = timezone.now().astimezone(KOLKATA_TZ).strftime('%d %b %Y, %I:%M %p')
 
@@ -255,7 +255,7 @@ def generate_report_excel(report_type: str, data: dict) -> bytes:
         summary = data.get('summary', {})
 
     if summary:
-        ws.cell(row=current_row, column=1, value="Summary Metrics").font = Font(name="Calibri", size=11, bold=True, color="8C331A")
+        ws.cell(row=current_row, column=1, value="Summary Metrics").font = Font(name="Calibri", size=11, bold=True, color="0E6B2C")
         current_row += 1
 
         for k, v in summary.items():

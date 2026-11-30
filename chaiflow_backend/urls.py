@@ -31,7 +31,7 @@ urlpatterns = [
     path('api/v1/auth/delivery/request-otp/', DeliveryRequestOtpView.as_view(), name='delivery_request_otp'),
     path('api/v1/auth/delivery/verify-otp/', DeliveryVerifyOtpView.as_view(), name='delivery_verify_otp'),
 
-    # Chai Flow Modules
+    # Basant Foods Modules
     path('api/v1/accounts/', include('accounts.urls')),
     path('api/v1/customers/', include('billing.customer_urls')),
     path('api/v1/products/', include('products.urls')),

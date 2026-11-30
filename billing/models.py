@@ -64,7 +64,7 @@ class CompanyProductPrice(models.Model):
 
 class Customer(HindiAutoFillMixin, models.Model):
     """
-    Centralized Customer entity for Chai Flow:
+    Centralized Customer entity for Basant Foods:
     - Name, Mobile number (+91), Delivery address
     - Preserves link to historical Company if migrated
     - Individual billing cycle day (1-31) for monthly billing

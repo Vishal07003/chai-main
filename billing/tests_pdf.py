@@ -214,7 +214,7 @@ class PaymentReceiptPDFTestCase(TestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response['Content-Type'], 'application/pdf')
         self.assertTrue(response.content.startswith(b'%PDF'))
-        self.assertIn(f"ChaiFlow_Receipt_{payment.id}", response['Content-Disposition'])
+        self.assertIn(f"BasantFoods_Receipt_{payment.id}", response['Content-Disposition'])
 
     def test_bank_transfer_payment_receipt_pdf(self):
         payment = Payment.objects.create(

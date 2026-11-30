@@ -75,6 +75,7 @@ from .serializers import (
     CustomerDeliveryRecordSerializer,
     CustomerDeliveryRecordCorrectionSerializer,
 )
+from .india_time import india_time
 from .pdf_generator import generate_invoice_pdf, generate_payment_receipt_pdf
 from .ledger_service import LedgerService
 from .payment_service import PaymentAllocationService
@@ -335,8 +336,8 @@ class CustomerViewSet(viewsets.ModelViewSet):
         payments = overview.get('payment_history', [])
 
         if start_date_str and end_date_str:
-            invoices = [inv for inv in invoices if inv.get('created_at') and start_date_str <= inv['created_at'][:10] <= end_date_str]
-            payments = [p for p in payments if p.get('received_at') and start_date_str <= p['received_at'][:10] <= end_date_str]
+            invoices = [inv for inv in invoices if inv.get('created_at') and start_date_str <= india_time(inv['created_at']).date().isoformat() <= end_date_str]
+            payments = [p for p in payments if p.get('received_at') and start_date_str <= india_time(p['received_at']).date().isoformat() <= end_date_str]
             period_label = f"{start_date_str} to {end_date_str}"
         else:
             period_label = "Complete Ledger History"
@@ -394,8 +395,8 @@ class CustomerViewSet(viewsets.ModelViewSet):
         payments = overview.get('payment_history', [])
 
         if start_date_str and end_date_str:
-            invoices = [inv for inv in invoices if inv.get('created_at') and start_date_str <= inv['created_at'][:10] <= end_date_str]
-            payments = [p for p in payments if p.get('received_at') and start_date_str <= p['received_at'][:10] <= end_date_str]
+            invoices = [inv for inv in invoices if inv.get('created_at') and start_date_str <= india_time(inv['created_at']).date().isoformat() <= end_date_str]
+            payments = [p for p in payments if p.get('received_at') and start_date_str <= india_time(p['received_at']).date().isoformat() <= end_date_str]
             period_label = f"{start_date_str} to {end_date_str}"
         else:
             period_label = "Complete Ledger History"
@@ -417,7 +418,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
         }
 
         excel_bytes = generate_customer_ledger_excel(customer, period_data)
-        filename = f"ChaiFlow_Ledger_{customer.name.replace(' ', '_')}_{customer.id}.xlsx"
+        filename = f"BasantFoods_Ledger_{customer.name.replace(' ', '_')}_{customer.id}.xlsx"
 
         response = HttpResponse(
             excel_bytes,
@@ -863,7 +864,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         invoice = self.get_object()
         pdf_bytes = generate_invoice_pdf(invoice)
 
-        filename = f"ChaiFlow_{invoice.invoice_number or f'INV-{invoice.id}'}.pdf"
+        filename = f"BasantFoods_{invoice.invoice_number or f'INV-{invoice.id}'}.pdf"
         response = HttpResponse(pdf_bytes, content_type='application/pdf')
         response['Content-Disposition'] = f'inline; filename="{filename}"'
         response['Content-Length'] = len(pdf_bytes)
@@ -872,12 +873,14 @@ class InvoiceViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'])
     def breakdown(self, request, pk=None):
         """
-        Returns structured date-wise and order-wise breakdown for a monthly invoice.
+        Returns structured date-wise and order-wise breakdown for an invoice, plus `daywise`:
+        the Date | products | Total table shown in the app and the PDF (null if it can't be split by date).
         Hierarchy: Customer -> Billing Period -> Delivery Date -> Individual Order -> Product Item.
         """
         invoice = self.get_object()
         from .monthly_service import MonthlyBillingService
         breakdown_data = MonthlyBillingService.get_monthly_invoice_breakdown(invoice)
+        breakdown_data['daywise'] = MonthlyBillingService.get_invoice_daywise(invoice, breakdown_data)
         return Response(breakdown_data, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=['get'], renderer_classes=[PassthroughExcelRenderer])
@@ -889,7 +892,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         from .monthly_excel_generator import generate_monthly_invoice_excel
         excel_bytes = generate_monthly_invoice_excel(invoice)
 
-        filename = f"ChaiFlow_Monthly_{invoice.invoice_number or f'INV-{invoice.id}'}.xlsx"
+        filename = f"BasantFoods_Monthly_{invoice.invoice_number or f'INV-{invoice.id}'}.xlsx"
         response = HttpResponse(
             excel_bytes,
             content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -1211,7 +1214,7 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
         payment = self.get_object()
         pdf_bytes = generate_payment_receipt_pdf(payment)
 
-        filename = f"ChaiFlow_Receipt_{payment.id}_{payment.received_at.strftime('%Y-%m-%d')}.pdf"
+        filename = f"BasantFoods_Receipt_{payment.id}_{india_time(payment.received_at).strftime('%Y-%m-%d')}.pdf"
         response = HttpResponse(pdf_bytes, content_type='application/pdf')
         response['Content-Disposition'] = f'inline; filename="{filename}"'
         response['Content-Length'] = len(pdf_bytes)

@@ -105,7 +105,7 @@ class DailyBusinessReminderService:
         """
         Builds title, body, and payload for the daily reminder.
         """
-        title = "Chai Flow — Daily Business Reminder"
+        title = "Basant Foods — Daily Business Reminder"
         body = (
             f"• Pending Payments: {summary['pending_payments_count']}\n"
             f"• Partial Payments: {summary['partial_payments_count']}\n"

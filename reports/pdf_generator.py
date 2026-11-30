@@ -18,6 +18,7 @@ from reportlab.platypus import (
 )
 from reportlab.pdfgen import canvas
 from django.utils import timezone
+from billing.pdf_generator import with_logo
 from .utils import KOLKATA_TZ
 
 _REPORT_FONT_INITIALIZED = False
@@ -88,7 +89,7 @@ class ReportNumberedCanvas(canvas.Canvas):
         self.line(15 * mm, 14 * mm, 282 * mm if self._pagesize == landscape(A4) else 195 * mm, 14 * mm)
 
         # Brand note
-        self.drawString(15 * mm, 9 * mm, "Chai Flow • Confidential Financial & Business Report")
+        self.drawString(15 * mm, 9 * mm, "Basant Foods • Confidential Financial & Business Report")
         page_str = f"Page {self._pageNumber} of {page_count}"
         right_margin = 282 * mm if self._pagesize == landscape(A4) else 195 * mm
         self.drawRightString(right_margin, 9 * mm, page_str)
@@ -97,7 +98,7 @@ class ReportNumberedCanvas(canvas.Canvas):
 
 def generate_report_pdf(report_type: str, data: dict) -> bytes:
     """
-    Renders clean, branded A4 landscape PDF for any Chai Flow report or Unified Business Report.
+    Renders clean, branded A4 landscape PDF for any Basant Foods report or Unified Business Report.
     """
     _init_report_fonts()
 
@@ -118,7 +119,7 @@ def generate_report_pdf(report_type: str, data: dict) -> bytes:
         fontName=_REPORT_FONT_BOLD,
         fontSize=18,
         leading=22,
-        textColor=colors.HexColor('#8C331A'),
+        textColor=colors.HexColor('#0E6B2C'),
     )
     meta_style = ParagraphStyle(
         'RepMeta',
@@ -134,7 +135,7 @@ def generate_report_pdf(report_type: str, data: dict) -> bytes:
         fontName=_REPORT_FONT_BOLD,
         fontSize=13,
         leading=17,
-        textColor=colors.HexColor('#8C331A'),
+        textColor=colors.HexColor('#0E6B2C'),
         spaceBefore=8,
         spaceAfter=4,
     )
@@ -167,7 +168,7 @@ def generate_report_pdf(report_type: str, data: dict) -> bytes:
         # 1. Title Header Table
         header_data = [
             [
-                Paragraph("<b>Chai Flow</b> — Unified Business Report", title_style),
+                with_logo(Paragraph("<b>Basant Foods</b> — Unified Business Report", title_style), 174 * mm, 16 * mm),
                 Paragraph(f"<b>Reporting Period:</b> {date_label}<br/><b>Generated:</b> {now_str}", meta_style)
             ]
         ]
@@ -224,7 +225,7 @@ def generate_report_pdf(report_type: str, data: dict) -> bytes:
                 tbl_data.append([Paragraph(str(c), cell_body_style) for c in r])
             tbl = Table(tbl_data, colWidths=widths, repeatRows=1)
             tbl.setStyle(TableStyle([
-                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#8C331A')),
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#0E6B2C')),
                 ('ALIGN', (0, 0), (-1, 0), 'LEFT'),
                 ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
                 ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.HexColor('#FFFFFF'), colors.HexColor('#FDFBF7')]),
@@ -403,7 +404,7 @@ def generate_report_pdf(report_type: str, data: dict) -> bytes:
 
     header_data = [
         [
-            Paragraph(f"<b>Chai Flow</b> — {report_title}", title_style),
+            with_logo(Paragraph(f"<b>Basant Foods</b> — {report_title}", title_style), 174 * mm, 16 * mm),
             Paragraph(f"<b>Period:</b> {date_label}<br/><b>Generated:</b> {now_str}", meta_style)
         ]
     ]
@@ -662,7 +663,7 @@ def generate_report_pdf(report_type: str, data: dict) -> bytes:
     if table_rows:
         data_table = Table(table_rows, colWidths=col_widths, repeatRows=1)
         data_table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#8C331A')),
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#0E6B2C')),
             ('ALIGN', (0, 0), (-1, 0), 'LEFT'),
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
             ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.HexColor('#FFFFFF'), colors.HexColor('#FDFBF7')]),

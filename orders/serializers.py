@@ -83,7 +83,7 @@ class OrderSerializer(serializers.ModelSerializer):
         name = self.get_customer_name(obj) or 'Customer'
         import urllib.parse
         encoded = urllib.parse.quote(name)
-        return f"https://ui-avatars.com/api/?name={encoded}&background=8C331A&color=FFF&bold=true"
+        return f"https://ui-avatars.com/api/?name={encoded}&background=0E6B2C&color=FFF&bold=true"
 
     def get_order_number(self, obj):
         return f"ORD-{obj.id:04d}" if obj.id else f"ORD-{obj.id}"

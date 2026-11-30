@@ -331,10 +331,10 @@ class ReportsBackendEngineTests(TestCase):
         self.assertEqual(resp_pdf.status_code, status.HTTP_200_OK)
         self.assertEqual(resp_pdf['Content-Type'], 'application/pdf')
         self.assertTrue(resp_pdf.content.startswith(b'%PDF'))
-        self.assertIn('ChaiFlow_Business_Report_Last_30_Days.pdf', resp_pdf['Content-Disposition'])
+        self.assertIn('BasantFoods_Business_Report_Last_30_Days.pdf', resp_pdf['Content-Disposition'])
 
         # Excel export of unified report
         resp_excel = self.client.get('/api/v1/reports/export/excel/?report_type=unified&filter_type=last_30_days')
         self.assertEqual(resp_excel.status_code, status.HTTP_200_OK)
         self.assertTrue(resp_excel.content.startswith(b'PK'))
-        self.assertIn('ChaiFlow_Business_Report_Last_30_Days.xlsx', resp_excel['Content-Disposition'])
+        self.assertIn('BasantFoods_Business_Report_Last_30_Days.xlsx', resp_excel['Content-Disposition'])

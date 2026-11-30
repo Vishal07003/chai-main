@@ -4,6 +4,7 @@ from datetime import date, datetime, time
 from django.db import transaction, models
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError, PermissionDenied
+from .india_time import india_time
 from .models import Invoice, InvoiceItem, InvoiceOrder, Customer, Company, Payment
 from orders.models import Order, OrderItem
 from products.models import Product
@@ -332,11 +333,11 @@ class MonthlyBillingService:
             if order.scheduled_delivery_date:
                 del_date = order.scheduled_delivery_date
             elif delivery and delivery.delivered_time:
-                del_date = delivery.delivered_time.date()
+                del_date = india_time(delivery.delivered_time).date()
             elif order.created_at:
-                del_date = order.created_at.date()
+                del_date = india_time(order.created_at).date()
             else:
-                del_date = invoice.created_at.date()
+                del_date = india_time(invoice.created_at).date()
 
             date_key = del_date.isoformat()
 
@@ -385,9 +386,9 @@ class MonthlyBillingService:
             if order.scheduled_delivery_time:
                 time_str = order.scheduled_delivery_time.strftime('%I:%M %p')
             elif delivery and delivery.delivered_time:
-                time_str = delivery.delivered_time.strftime('%I:%M %p')
+                time_str = india_time(delivery.delivered_time).strftime('%I:%M %p')
             elif order.created_at:
-                time_str = order.created_at.strftime('%I:%M %p')
+                time_str = india_time(order.created_at).strftime('%I:%M %p')
 
             dates_dict[date_key]['orders'].append({
                 'order_id': order.id,
@@ -434,3 +435,44 @@ class MonthlyBillingService:
             'payment_status': status_display,
         }
 
+    @classmethod
+    def get_invoice_daywise(cls, invoice: Invoice, breakdown: dict = None):
+        """
+        Date | products | Total table (build_daywise) for a bill. It always adds up to invoice.subtotal.
+        - Linked orders match the bill's items: one row per delivery date.
+        - Otherwise (counter bill, or bill edited after creation) and at most one date: the bill's items on that date.
+        - Edited bill covering several dates: None. The new quantities can't be split by date, so show the item list.
+        """
+        from .customer_ledger_pdf import build_daywise
+
+        breakdown = breakdown or cls.get_monthly_invoice_breakdown(invoice)
+        dates = breakdown['dates']
+
+        def record(day, product_id, name, quantity, amount):
+            # Items without a product are told apart by name
+            return {'delivery_date': day, 'product_id': product_id or name, 'product_name': name,
+                    'quantity': quantity, 'amount': amount}
+
+        def totals(records):
+            result = {}
+            for r in records:
+                qty, amount = result.get(r['product_id'], (0, Decimal('0')))
+                result[r['product_id']] = (qty + r['quantity'], amount + r['amount'])
+            return result
+
+        delivered = [
+            record(d['date'], i['product_id'], i['product_name'], i['quantity'], i['line_amount'])
+            for d in dates for o in d['orders'] for i in o['items']
+        ]
+        # India date, not server UTC: an early-morning bill must not show as the day before
+        bill_date = dates[0]['date'] if dates else india_time(invoice.created_at).date()
+        billed = [
+            record(bill_date, i.product_id, i.product_name, i.quantity, i.total_price)
+            for i in invoice.items.all()
+        ]
+
+        if sum((r['amount'] for r in billed), Decimal('0')) != invoice.subtotal:
+            return None
+        if totals(delivered) == totals(billed):
+            return build_daywise(delivered)
+        return build_daywise(billed) if len(dates) <= 1 else None

@@ -12,7 +12,7 @@ from .utils import KOLKATA_TZ
 
 class ReportsEngine:
     """
-    Centralized High-Performance Domain Engine for all 8 Chai Flow Reports:
+    Centralized High-Performance Domain Engine for all 8 Basant Foods Reports:
     - Pure database-level aggregations
     - Strict accounting isolation (Finalized invoices only, Drafts excluded)
     - Advance payments accounted under collections, excluded from sales

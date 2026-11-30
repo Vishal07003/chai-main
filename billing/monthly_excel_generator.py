@@ -23,16 +23,16 @@ def generate_monthly_invoice_excel(invoice) -> bytes:
     ws.title = f"Monthly Bill {breakdown['billing_period']}"[:31]
 
     # Theme styles
-    header_fill = PatternFill(start_color="8C331A", end_color="8C331A", fill_type="solid")
+    header_fill = PatternFill(start_color="0E6B2C", end_color="0E6B2C", fill_type="solid")
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    title_font = Font(name="Calibri", size=14, bold=True, color="8C331A")
+    title_font = Font(name="Calibri", size=14, bold=True, color="0E6B2C")
     meta_font = Font(name="Calibri", size=10, italic=True, color="554A42")
-    date_header_fill = PatternFill(start_color="FDF2EC", end_color="FDF2EC", fill_type="solid")
-    date_header_font = Font(name="Calibri", size=11, bold=True, color="8C331A")
-    daily_sub_fill = PatternFill(start_color="FAF5F0", end_color="FAF5F0", fill_type="solid")
+    date_header_fill = PatternFill(start_color="E8F3E5", end_color="E8F3E5", fill_type="solid")
+    date_header_font = Font(name="Calibri", size=11, bold=True, color="0E6B2C")
+    daily_sub_fill = PatternFill(start_color="E8F3E5", end_color="E8F3E5", fill_type="solid")
     daily_sub_font = Font(name="Calibri", size=10, bold=True, color="2C201A")
     summary_label_font = Font(name="Calibri", size=10, bold=True, color="4A3E38")
-    grand_total_font = Font(name="Calibri", size=12, bold=True, color="8C331A")
+    grand_total_font = Font(name="Calibri", size=12, bold=True, color="0E6B2C")
 
     border_thin = Border(
         left=Side(style='thin', color='EFEAE4'),
@@ -44,11 +44,11 @@ def generate_monthly_invoice_excel(invoice) -> bytes:
         left=Side(style='thin', color='EFEAE4'),
         right=Side(style='thin', color='EFEAE4'),
         top=Side(style='thin', color='EFEAE4'),
-        bottom=Side(style='double', color='8C331A')
+        bottom=Side(style='double', color='0E6B2C')
     )
 
     # 1. Company & Invoice Header
-    ws['A1'] = "Chai Flow — Monthly Consolidated Invoice"
+    ws['A1'] = "Basant Foods — Monthly Consolidated Invoice"
     ws['A1'].font = title_font
 
     inv_num = breakdown['invoice_number'] or f"INV-{invoice.id}"
