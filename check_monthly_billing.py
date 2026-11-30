@@ -5,7 +5,7 @@ Read-only check to run on the live server BEFORE deploying calendar-month billin
 
 Needs only this file: it works with the old code too, and never changes data.
 It lists delivered, unbilled orders that monthly billing would miss under the new rule
-(bills cover the 1st to the last day of the month, India time).
+(bills cover the 1st to the last day of the month, India time), and every open draft bill.
 """
 import os
 from zoneinfo import ZoneInfo
@@ -44,6 +44,26 @@ def find_orders():
     return missed, waiting, no_customer
 
 
+def find_drafts():
+    """
+    Open drafts as (draft, orders, unbilled_orders, similar_bills).
+    similar_bills: bills for the same customer and total made on or after the draft. They may already cover it
+    (the app's Quick Billing screen made a new bill and left the draft open), so a person must compare them.
+    """
+    from billing.models import DraftInvoice, Invoice
+
+    result = []
+    for draft in DraftInvoice.objects.filter(status='draft').order_by('id'):
+        orders = [link.order for link in draft.draft_orders.select_related('order')]
+        similar = []
+        if draft.customer_id:
+            similar = list(Invoice.objects.filter(
+                customer_id=draft.customer_id, grand_total=draft.grand_total, created_at__gte=draft.created_at,
+            ).exclude(status='void').order_by('id'))
+        result.append((draft, orders, [o for o in orders if not o.has_invoice], similar))
+    return result
+
+
 def main():
     from django.db.models import Max, Q
     from billing.models import Customer
@@ -68,6 +88,20 @@ def main():
             value = sum(i.price * i.quantity for i in order.items.all())
             names = ', '.join(f'#{c.id} {c.name}' for c in who) or '-'
             print(f'  Order #{order.id}  {month}  {names}  ordered value Rs. {value}')
+
+    drafts = find_drafts()
+    print(f'\nOPEN DRAFTS: {len(drafts)}. Do not cancel one until you know its sale is billed')
+    for draft, orders, unbilled, similar in drafts:
+        created = draft.created_at.astimezone(INDIA)
+        customer = f'customer #{draft.customer_id}' if draft.customer_id else 'no customer'
+        print(f'  {draft.draft_number}  {created:%Y-%m-%d}  {draft.billing_source}  {customer}  Rs. {draft.grand_total}')
+        if orders:
+            print(f'    linked orders: {", ".join(f"#{o.id}" for o in orders)}; '
+                  f'not billed: {", ".join(f"#{o.id}" for o in unbilled) or "none"}')
+        else:
+            print('    no linked order: this draft may be the only record of the sale')
+        if similar:
+            print(f'    same customer and total, compare first: {", ".join(i.invoice_number for i in similar)}')
 
 
 if __name__ == '__main__':

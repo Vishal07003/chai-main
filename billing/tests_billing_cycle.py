@@ -357,3 +357,40 @@ class CustomerBillingCycleTests(TestCase):
 
         Invoice.objects.filter(id=bill.id).update(status='void')
         self.assertEqual(ids()[0], [])
+
+    def test_14_live_data_check_lists_open_drafts(self):
+        """Open drafts are listed with their unbilled orders and any bill that may already cover them."""
+        from billing.models import DraftInvoice, DraftInvoiceOrder, InvoiceOrder
+        from check_monthly_billing import find_drafts, main
+        cust = Customer.objects.create(name='Draft Cust', phone='9876500080')
+        items = [(self.chai, 1, Decimal('20.00'))]
+
+        def draft(number, total, **extra):
+            return DraftInvoice.objects.create(
+                draft_number=number, customer=cust, grand_total=Decimal(total), **extra)
+
+        def bill(number, total, **extra):
+            return Invoice.objects.create(
+                invoice_number=number, customer=cust, customer_name=cust.name, grand_total=Decimal(total), **extra)
+
+        before = bill('INV-BEFORE', '50.00')  # made before the draft: cannot be its copy
+        sale = draft('DRAFT-1', '50.00')
+        with_orders = draft('DRAFT-2', '40.00')
+        draft('DRAFT-3', '50.00', status='cancelled')
+        copy = bill('INV-COPY', '50.00')
+        bill('INV-VOID', '50.00', status='void')
+        billed, unbilled = (self._create_delivered_order(cust, date(2026, 11, 5), items) for _ in range(2))
+        for order in (billed, unbilled):
+            DraftInvoiceOrder.objects.create(draft=with_orders, order=order)
+        InvoiceOrder.objects.create(invoice=before, order=billed)
+
+        self.assertEqual(find_drafts(), [
+            (sale, [], [], [copy]),
+            (with_orders, mock.ANY, [unbilled], []),
+        ])
+        with mock.patch('builtins.print') as out:
+            main()
+        text = ' '.join(str(c.args[0]) for c in out.call_args_list)
+        self.assertIn('OPEN DRAFTS: 2', text)
+        self.assertIn('may be the only record of the sale', text)
+        self.assertNotIn('DRAFT-3', text)
