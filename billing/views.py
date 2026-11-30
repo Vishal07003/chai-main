@@ -357,8 +357,16 @@ class CustomerViewSet(viewsets.ModelViewSet):
             'payments': payments,
         }
 
+        from .customer_ledger_pdf import build_daywise
+        records = CustomerDeliveryRecord.objects.filter(customer=customer)
+        if start_date_str and end_date_str:
+            records = records.filter(delivery_date__gte=start_date_str, delivery_date__lte=end_date_str)
+        period_data['daywise'] = build_daywise(
+            records.values('delivery_date', 'product_id', 'product_name', 'quantity', 'amount')
+        )
+
         pdf_bytes = generate_customer_ledger_pdf(customer, period_data)
-        filename = f"ChaiFlow_Ledger_{customer.name.replace(' ', '_')}_{customer.id}.pdf"
+        filename = f"BasantFoods_Statement_{customer.name.replace(' ', '_')}_{customer.id}.pdf"
 
         response = HttpResponse(pdf_bytes, content_type='application/pdf')
         response['Content-Disposition'] = f'attachment; filename="{filename}"'

@@ -671,7 +671,10 @@ def _init_receipt_fonts():
     from reportlab.pdfbase.ttfonts import TTFont
 
     # Priority font candidates that support Unicode ₹ (U+20B9)
+    bundled = os.path.join(os.path.dirname(__file__), 'fonts')
     candidates = [
+        # Bundled with the app (Noto Sans, includes ₹): works on any server
+        (os.path.join(bundled, 'NotoSans-Regular.ttf'), os.path.join(bundled, 'NotoSans-Bold.ttf')),
         # Linux / Docker paths
         ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
         ("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"),
