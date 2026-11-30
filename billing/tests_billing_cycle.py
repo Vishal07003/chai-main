@@ -29,8 +29,8 @@ class CustomerBillingCycleTests(TestCase):
     5. Shorter month clamping (day 31 in 30-day month -> 30).
     6. February clamping for non-leap and leap years (2023 vs 2024).
     7. Consecutive non-overlapping periods.
-    8. Multi-customer monthly invoice generation with different billing cycle days.
-    9. Inclusion of orders strictly within the customer's specific billing cycle.
+    8. Monthly invoices cover the calendar month (1st to last day), whatever the stored cycle day.
+    9. Batch generation uses the same calendar month for customers with different cycle days.
     10. Duplicate invoice prevention and historical invoice preservation when cycle day changes.
     """
 
@@ -210,18 +210,18 @@ class CustomerBillingCycleTests(TestCase):
             self.assertEqual(e1 + timedelta(days=1), s2, f"Overlap/gap for cycle day {cycle_day}")
 
     def test_8_orders_included_strictly_in_customer_cycle(self):
-        """Orders outside customer's billing cycle are excluded from that month's invoice."""
-        # Customer A: cycle day 10 -> Nov 2026 cycle: Nov 10 to Dec 9
+        """Bills cover the 1st to the last day of the month, even if the customer has another cycle day."""
+        # Customer A: stored cycle day 10 is ignored -> Nov 2026 bill: Nov 1 to Nov 30
         custA = Customer.objects.create(name='Cust A', phone='9876500010', billing_cycle_day=10)
 
-        # Order 1: Nov 5 (Before cycle start: belongs to Oct period)
-        o_before = self._create_delivered_order(custA, date(2026, 11, 5), [(self.chai, 5, Decimal('20.00'))])
-        # Order 2: Nov 10 (On cycle start: in Nov period)
-        o_start = self._create_delivered_order(custA, date(2026, 11, 10), [(self.chai, 4, Decimal('20.00'))])
-        # Order 3: Dec 9 (On cycle end: in Nov period)
-        o_end = self._create_delivered_order(custA, date(2026, 12, 9), [(self.chai, 6, Decimal('20.00'))])
-        # Order 4: Dec 10 (After cycle end: belongs to Dec period)
-        o_after = self._create_delivered_order(custA, date(2026, 12, 10), [(self.chai, 7, Decimal('20.00'))])
+        # Order 1: Oct 31 (day before the month: belongs to Oct bill)
+        o_before = self._create_delivered_order(custA, date(2026, 10, 31), [(self.chai, 5, Decimal('20.00'))])
+        # Order 2: Nov 1 (first day: in Nov bill)
+        o_start = self._create_delivered_order(custA, date(2026, 11, 1), [(self.chai, 4, Decimal('20.00'))])
+        # Order 3: Nov 30 (last day: in Nov bill)
+        o_end = self._create_delivered_order(custA, date(2026, 11, 30), [(self.chai, 6, Decimal('20.00'))])
+        # Order 4: Dec 1 (day after the month: belongs to Dec bill)
+        o_after = self._create_delivered_order(custA, date(2026, 12, 1), [(self.chai, 7, Decimal('20.00'))])
 
         # Generate invoice for Nov 2026
         inv = MonthlyBillingService.generate_customer_monthly_invoice(
@@ -242,18 +242,17 @@ class CustomerBillingCycleTests(TestCase):
         self.assertEqual(inv.grand_total, Decimal('200.00'))
 
     def test_9_multi_customer_different_billing_cycle_days(self):
-        """Batch generation correctly segregates orders for customers with different cycle days."""
-        # Customer 1 (day 1): Nov 1 to Nov 30
+        """Batch generation bills the same calendar month for customers with different stored cycle days."""
+        # Both customers are billed Nov 1 to Nov 30
         cust1 = Customer.objects.create(name='Day 1 Cust', phone='9876500001', billing_cycle_day=1)
-        # Customer 2 (day 15): Nov 15 to Dec 14
         cust2 = Customer.objects.create(name='Day 15 Cust', phone='9876500015', billing_cycle_day=15)
 
-        # Order on Nov 5: Valid for cust1, but NOT for cust2 Nov cycle
+        # Orders on Nov 5: in the Nov bill of both customers
         o1 = self._create_delivered_order(cust1, date(2026, 11, 5), [(self.chai, 10, Decimal('20.00'))])  # 200
-        o2_early = self._create_delivered_order(cust2, date(2026, 11, 5), [(self.chai, 10, Decimal('20.00'))])
+        o2_nov = self._create_delivered_order(cust2, date(2026, 11, 5), [(self.chai, 10, Decimal('20.00'))])  # 200
 
-        # Order on Dec 5: NOT for cust1 Nov cycle, but Valid for cust2 Nov cycle
-        o2_in_cycle = self._create_delivered_order(cust2, date(2026, 12, 5), [(self.chai, 5, Decimal('20.00'))])  # 100
+        # Order on Dec 5: in the Dec bill, not the Nov bill
+        o2_dec = self._create_delivered_order(cust2, date(2026, 12, 5), [(self.chai, 5, Decimal('20.00'))])
 
         invoices = MonthlyBillingService.generate_monthly_invoices_for_month(
             year=2026,
@@ -269,9 +268,9 @@ class CustomerBillingCycleTests(TestCase):
         self.assertEqual(inv1.grand_total, Decimal('200.00'))
         self.assertIn(o1.id, inv1.invoice_orders.values_list('order_id', flat=True))
 
-        self.assertEqual(inv2.grand_total, Decimal('100.00'))
-        self.assertIn(o2_in_cycle.id, inv2.invoice_orders.values_list('order_id', flat=True))
-        self.assertNotIn(o2_early.id, inv2.invoice_orders.values_list('order_id', flat=True))
+        self.assertEqual(inv2.grand_total, Decimal('200.00'))
+        self.assertIn(o2_nov.id, inv2.invoice_orders.values_list('order_id', flat=True))
+        self.assertNotIn(o2_dec.id, inv2.invoice_orders.values_list('order_id', flat=True))
 
     def test_10_changing_cycle_day_preserves_historical_invoices(self):
         """Changing customer's cycle day preserves historical invoices and prevents duplicate regeneration."""

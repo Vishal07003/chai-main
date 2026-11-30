@@ -32,7 +32,8 @@ class MonthlyBillingService:
     @classmethod
     def get_customer_billing_period(cls, customer_or_cycle_day, year: int, month: int):
         """
-        Calculate customer-specific billing period based on customer's billing_cycle_day.
+        Billing period for a month. A Customer always gets the calendar month (1st to last day);
+        a plain day number gets the cycle starting on that day.
         Returns:
             start_date: inclusive start date (e.g. Nov 10, 2026)
             end_date: inclusive end date (e.g. Dec 9, 2026)
@@ -40,7 +41,7 @@ class MonthlyBillingService:
             end_dt: timezone-aware end datetime (max time on end_date)
             period_str: formatted period identifier 'YYYY-MM'
 
-        Cycle day behavior:
+        Cycle day behavior (plain day number only):
         - If cycle_day is 1: starts on 1st of month, ends on last day of same month.
         - If cycle_day is N (2..31):
           Cycle for (year, month) starts on day N of (year, month) [clamped to last day of that month]
@@ -52,7 +53,9 @@ class MonthlyBillingService:
         if isinstance(customer_or_cycle_day, (int, str)):
             cycle_day = int(customer_or_cycle_day)
         else:
-            cycle_day = getattr(customer_or_cycle_day, 'billing_cycle_day', 1) or 1
+            # Business rule: every customer's bill covers the calendar month (1st to last day),
+            # whatever billing_cycle_day is stored on the customer.
+            cycle_day = 1
 
         cycle_day = max(1, min(31, cycle_day))
         period_str = f"{year:04d}-{month:02d}"
@@ -93,7 +96,7 @@ class MonthlyBillingService:
     @classmethod
     def get_eligible_unbilled_orders(cls, customer: Customer, year: int, month: int):
         """
-        Find all delivered orders for the customer within the customer's billing cycle period
+        Find all delivered orders for the customer within the calendar month
         for the given year and month that have NOT yet been invoiced.
         Includes orders from both Daily Schedule and Quick Billing / One-Time.
         """
