@@ -259,7 +259,18 @@ class DeliveryPartnerSchedulePermissionsTestCase(TestCase):
             ]
         }, format='json')
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn('Duplicate delivery times for the same schedule are not allowed.', str(resp.data))
+        self.assertIn('Each product can be added only once per delivery time.', str(resp.data))
+
+    def test_partner_update_slots_allows_two_products_at_same_time(self):
+        """One delivery time can carry several products (one order is generated per time)."""
+        resp = self.partner_client.post(f'/api/v1/orders/schedules/{self.schedule.id}/update-slots/', {
+            'slots': [
+                {'delivery_time': '09:00:00', 'product_id': self.product1.id, 'quantity': 6},
+                {'delivery_time': '09:00:00', 'product_id': self.product2.id, 'quantity': 4}
+            ]
+        }, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.schedule.slots.count(), 2)
 
     def test_partner_cannot_modify_invoices_or_payments(self):
         """Action 10: Delivery partner is strictly forbidden from creating/modifying invoices, payments, balances."""
