@@ -308,6 +308,11 @@ class InvoiceCreateSerializer(serializers.Serializer):
         company_id = attrs.get('company_id')
         customer_id = attrs.get('customer_id')
 
+        # Every bill belongs to a registered customer (dues, statements and payments are per customer);
+        # a company alone is not enough.
+        if not customer_id:
+            raise serializers.ValidationError({'customer_id': 'A registered customer must be selected for every bill.'})
+
         if customer_id:
             try:
                 Customer.objects.get(id=customer_id)

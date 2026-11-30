@@ -21,8 +21,9 @@ class BillingTests(TestCase):
         self.customer = Customer.objects.create(name='Ramesh Kumar', phone='9876543210', address='Shop 12')
 
     def test_create_walkin_quick_bill_full_cash(self):
-        """Walk-in bill without customer, fully paid by cash."""
+        """Counter bill for a registered customer, fully paid by cash (customer is mandatory)."""
         data = {
+            'customer_id': self.customer.id,
             'items': [
                 {'product_id': self.tea.id, 'quantity': 2},    # 20 * 2 = 40
                 {'product_id': self.snack.id, 'quantity': 1},  # 30 * 1 = 30 -> Total 70.00
@@ -32,7 +33,7 @@ class BillingTests(TestCase):
         }
         res = self.client.post('/api/v1/billing/invoices/', data, format='json')
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(res.data['customer_name'], 'Walk-in Customer')
+        self.assertEqual(res.data['customer_name'], 'Ramesh Kumar')
         self.assertEqual(Decimal(res.data['grand_total']), Decimal('70.00'))
         self.assertEqual(Decimal(res.data['total_paid']), Decimal('70.00'))
         self.assertEqual(Decimal(res.data['pending_amount']), Decimal('0.00'))
@@ -114,6 +115,7 @@ class BillingTests(TestCase):
         """Dashboard calculates total sales, cash received, online received and pending."""
         # Create bill 1: 50.00 (paid 50 cash)
         self.client.post('/api/v1/billing/invoices/', {
+            'customer_id': self.customer.id,
             'items': [{'product_id': self.tea.id, 'quantity': 1}, {'product_id': self.snack.id, 'quantity': 1}],
             'initial_payment_amount': '50.00',
             'initial_payment_method': 'cash',
@@ -121,6 +123,7 @@ class BillingTests(TestCase):
 
         # Create bill 2: 40.00 (paid 20 online, 20 pending)
         self.client.post('/api/v1/billing/invoices/', {
+            'customer_id': self.customer.id,
             'items': [{'product_id': self.tea.id, 'quantity': 2}],
             'initial_payment_amount': '20.00',
             'initial_payment_method': 'online',
@@ -206,6 +209,7 @@ class BillingTests(TestCase):
 
         # 1. Discount = 5, Received = 120 -> Paid in Full
         res1 = self.client.post('/api/v1/billing/invoices/', {
+            'customer_id': self.customer.id,
             'items': [{'product_id': item_product.id, 'quantity': 1}],
             'discount_amount': '5.00',
             'initial_payment_amount': '120.00',
@@ -221,6 +225,7 @@ class BillingTests(TestCase):
 
         # 2. Discount = 5, Received = 100 -> Partially Paid (Pending = 20)
         res2 = self.client.post('/api/v1/billing/invoices/', {
+            'customer_id': self.customer.id,
             'items': [{'product_id': item_product.id, 'quantity': 1}],
             'discount_amount': '5.00',
             'initial_payment_amount': '100.00',
@@ -236,6 +241,7 @@ class BillingTests(TestCase):
 
         # 3. Discount cannot exceed subtotal
         res3 = self.client.post('/api/v1/billing/invoices/', {
+            'customer_id': self.customer.id,
             'items': [{'product_id': item_product.id, 'quantity': 1}],
             'discount_amount': '150.00',
         }, format='json')
@@ -244,6 +250,7 @@ class BillingTests(TestCase):
 
         # 4. Negative discount rejected
         res4 = self.client.post('/api/v1/billing/invoices/', {
+            'customer_id': self.customer.id,
             'items': [{'product_id': item_product.id, 'quantity': 1}],
             'discount_amount': '-10.00',
         }, format='json')
