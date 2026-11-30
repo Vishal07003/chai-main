@@ -4,7 +4,7 @@ from datetime import date, datetime, time
 from django.db import transaction, models
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError, PermissionDenied
-from .india_time import india_time
+from .india_time import INDIA, india_time
 from .models import Invoice, InvoiceItem, InvoiceOrder, Customer, Company, Payment
 from orders.models import Order, OrderItem
 from products.models import Product
@@ -82,8 +82,9 @@ class MonthlyBillingService:
             from datetime import timedelta
             end_date = next_start_date - timedelta(days=1)
 
-        start_dt = timezone.make_aware(datetime.combine(start_date, time.min))
-        end_dt = timezone.make_aware(datetime.combine(end_date, time.max))
+        # Days start and end at midnight in India, not server UTC
+        start_dt = datetime.combine(start_date, time.min, tzinfo=INDIA)
+        end_dt = datetime.combine(end_date, time.max, tzinfo=INDIA)
         return start_date, end_date, start_dt, end_dt
 
     @classmethod

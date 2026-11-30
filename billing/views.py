@@ -778,7 +778,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         month = request.data.get('month')
         customer_ids = request.data.get('customer_ids')
 
-        now = timezone.now()
+        now = india_time(timezone.now())  # default to the current month in India
         try:
             year = int(year) if year is not None else now.year
             month = int(month) if month is not None else now.month

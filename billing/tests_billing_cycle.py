@@ -1,6 +1,7 @@
 from decimal import Decimal
 import calendar
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone as dt_timezone
+from unittest import mock
 from django.test import TestCase
 from django.contrib.auth.models import User
 from django.utils import timezone
@@ -305,3 +306,54 @@ class CustomerBillingCycleTests(TestCase):
         self.assertEqual(inv.invoice_number, orig_inv_num)
         self.assertEqual(inv.grand_total, Decimal('200.00'))
         self.assertEqual(inv.billing_period, '2026-11')
+
+    def _create_unscheduled_order(self, customer, created_utc):
+        order = self._create_delivered_order(customer, created_utc.date(), [(self.chai, 1, Decimal('20.00'))])
+        Order.objects.filter(id=order.id).update(scheduled_delivery_date=None, created_at=created_utc)
+        return order
+
+    def test_11_unscheduled_orders_use_india_month(self):
+        """Orders with no scheduled date go on the bill for their month in India."""
+        cust = Customer.objects.create(name='India Cust', phone='9876500060')
+
+        def at(*args):
+            return self._create_unscheduled_order(cust, datetime(*args, tzinfo=dt_timezone.utc)).id
+
+        at(2026, 10, 31, 18, 29)          # 31 Oct 23:59 in India
+        first = at(2026, 10, 31, 18, 30)  # 1 Nov 00:00 in India
+        last = at(2026, 11, 30, 18, 29)   # 30 Nov 23:59 in India
+        at(2026, 11, 30, 18, 30)          # 1 Dec 00:00 in India
+
+        eligible = MonthlyBillingService.get_eligible_unbilled_orders(cust, 2026, 11)
+        self.assertEqual({o.id for o in eligible}, {first, last})
+
+    def test_12_generate_monthly_defaults_to_india_month(self):
+        now = datetime(2026, 10, 31, 20, 0, tzinfo=dt_timezone.utc)  # 1 Nov 01:30 in India
+        with mock.patch('billing.views.timezone.now', return_value=now), \
+                mock.patch.object(MonthlyBillingService, 'generate_monthly_invoices_for_month', return_value=[]) as gen:
+            resp = self.client.post('/api/v1/billing/invoices/generate-monthly/', {}, format='json')
+        self.assertLess(resp.status_code, 300)
+        self.assertEqual((gen.call_args.kwargs['year'], gen.call_args.kwargs['month']), (2026, 11))
+
+    def test_13_live_data_check_finds_missed_orders(self):
+        """check_monthly_billing.py: an order is missed only if its month already has a bill that isn't void."""
+        from check_monthly_billing import find_orders, main
+        cust = Customer.objects.create(name='Switch Cust', phone='9876500070', billing_cycle_day=10)
+        items = [(self.chai, 1, Decimal('20.00'))]
+        # Old rule: the November bill (10 Nov - 9 Dec) exists; 5 Nov belonged to the October bill, never made
+        bill = Invoice.objects.create(invoice_number='INV-OLD-1', customer=cust, customer_name=cust.name,
+                                      billing_type='monthly', billing_period='2026-11')
+        missed = self._create_delivered_order(cust, date(2026, 11, 5), items)
+        waiting = self._create_delivered_order(cust, date(2026, 10, 20), items)
+        orphan = self._create_delivered_order(None, date(2026, 11, 5), items)
+
+        def ids():
+            return [[row[0].id for row in rows] for rows in find_orders()]
+
+        self.assertEqual(ids(), [[missed.id], [waiting.id], [orphan.id]])
+        with mock.patch('builtins.print') as out:
+            main()
+        self.assertIn('day 10, last monthly bill: 2026-11', ' '.join(str(c.args[0]) for c in out.call_args_list))
+
+        Invoice.objects.filter(id=bill.id).update(status='void')
+        self.assertEqual(ids()[0], [])
