@@ -110,6 +110,25 @@ class Phase3DeliveryWorkflowTests(TestCase):
         self.assertEqual(d_item.ordered_quantity, 2)
         self.assertTrue(d_item.has_discrepancy)
 
+    def test_p3_4b_driver_adds_extra_product_at_the_door(self):
+        """P3-4b: A product not on the order joins it at its normal rate; sending again doesn't add it twice"""
+        samosa = Product.objects.create(name='Samosa', price=Decimal('15.00'), category=self.cat)
+        self.client.force_authenticate(user=self.driver1)
+        payload = {'items': [
+            {'product_id': self.chai.id, 'delivered_quantity': 2},
+            {'product_id': samosa.id, 'delivered_quantity': 4},
+        ]}
+        url = f'/api/v1/deliveries/{self.delivery.id}/record-delivered-quantities/'
+        self.assertEqual(self.client.post(url, payload, format='json').status_code, status.HTTP_200_OK)
+        self.assertEqual(self.client.post(url, payload, format='json').status_code, status.HTTP_200_OK)  # offline replay
+
+        line = OrderItem.objects.get(order=self.order, product=samosa)
+        self.assertEqual((line.quantity, line.price), (4, Decimal('15.00')))
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.total_amount, Decimal('300.00'))
+        d_item = DeliveryItem.objects.get(delivery=self.delivery, product=samosa)
+        self.assertEqual((d_item.ordered_quantity, d_item.delivered_quantity), (0, 4))
+
     def test_p3_5_location_pings_buffered_and_recorded(self):
         """P3-5: Location updates recorded during active delivery"""
         self.client.force_authenticate(user=self.driver1)

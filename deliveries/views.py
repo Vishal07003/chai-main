@@ -1,10 +1,13 @@
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import MethodNotAllowed, PermissionDenied, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from django.utils import timezone
-from django.db.models import Q
+from django.utils.dateparse import parse_datetime
+from django.db import transaction
+from django.db.models import ProtectedError, Q
+from accounts.permissions import IsOwnerOrReadOnly, is_owner as user_is_owner
 from .models import (
     Delivery,
     DeliveryItem,
@@ -20,6 +23,8 @@ from .serializers import (
     DeliveryScheduleSerializer,
     DeliveryLocationLogSerializer,
     DeliveryStatusHistorySerializer,
+    DeliveredQuantitySerializer,
+    LocationPingSerializer,
 )
 
 class OptionalPagination(PageNumberPagination):
@@ -97,7 +102,11 @@ class DeliveryViewSet(viewsets.ModelViewSet):
                 return partner_qs.filter(status=status_param)
             return partner_qs
 
-        return queryset.filter(order__customer=user)
+        return queryset.filter(Q(order__customer=user) | Q(order__customer_profile__user=user))
+
+    def create(self, request, *args, **kwargs):
+        # Deliveries are created with their order; a direct POST has no order and used to crash
+        raise MethodNotAllowed(request.method)
 
     def perform_update(self, serializer):
         user = self.request.user
@@ -203,39 +212,38 @@ class DeliveryViewSet(viewsets.ModelViewSet):
         if not pings_data:
             pings_data = [request.data]
 
+        if not isinstance(pings_data, list) or not all(hasattr(p, 'get') for p in pings_data):
+            raise ValidationError({'pings': 'Must be a list of location pings.'})
+        # Pings without a position are skipped; everything else is checked before anything is saved
+        pings = LocationPingSerializer(many=True, data=[
+            p for p in pings_data if p.get('latitude') is not None and p.get('longitude') is not None
+        ])
+        pings.is_valid(raise_exception=True)
+
         saved_logs = []
         latest_lat = None
         latest_lng = None
 
-        for p in pings_data:
-            lat = p.get('latitude')
-            lng = p.get('longitude')
-            if lat is None or lng is None:
-                continue
-
-            rec_time_str = p.get('recorded_at')
-            rec_time = timezone.now()
-            if rec_time_str:
-                try:
-                    from dateutil.parser import parse
-                    rec_time = parse(rec_time_str)
-                    if timezone.is_naive(rec_time):
-                        rec_time = timezone.make_aware(rec_time)
-                except Exception:
-                    rec_time = timezone.now()
+        for p in pings.validated_data:
+            try:
+                rec_time = parse_datetime(p.get('recorded_at') or '') or timezone.now()
+            except ValueError:
+                rec_time = timezone.now()
+            if timezone.is_naive(rec_time):
+                rec_time = timezone.make_aware(rec_time)
 
             log = DeliveryLocationLog.objects.create(
                 delivery=delivery,
                 driver=user,
-                latitude=float(lat),
-                longitude=float(lng),
+                latitude=p['latitude'],
+                longitude=p['longitude'],
                 accuracy=p.get('accuracy'),
                 speed=p.get('speed'),
                 recorded_at=rec_time,
             )
             saved_logs.append(log)
-            latest_lat = float(lat)
-            latest_lng = float(lng)
+            latest_lat = p['latitude']
+            latest_lng = p['longitude']
 
         if latest_lat is not None and latest_lng is not None:
             delivery.current_lat = latest_lat
@@ -263,28 +271,59 @@ class DeliveryViewSet(viewsets.ModelViewSet):
         if not is_owner and delivery.driver != user:
             raise PermissionDenied("Only the assigned driver or owner can record delivered quantities.")
 
-        items_payload = request.data.get('items', [])
+        # These quantities are used for billing, so a driver can't change them after the delivery is closed
+        if not is_owner and delivery.status in ('delivered', 'failed'):
+            raise ValidationError({'error': f"Quantities can't be changed once the delivery is '{delivery.status}'."})
+
+        rows = DeliveredQuantitySerializer(many=True, data=request.data.get('items', []))
+        rows.is_valid(raise_exception=True)
+        from products.models import Product
+        from orders.models import OrderItem
+        from billing.invoicing_service import InvoicingService
+
+        order = delivery.order
+        ordered = dict(order.items.values_list('product_id', 'quantity'))
+        extra_ids = [r['product_id'] for r in rows.validated_data if r['product_id'] not in ordered]
+        extras = {p.id: p for p in Product.objects.filter(id__in=extra_ids, is_available=True)}
+        missing = set(extra_ids) - set(extras)
+        if missing:
+            raise ValidationError({'items': f"Product {missing.pop()} is not available."})
+
         saved_items = []
+        with transaction.atomic():
+            # Products the customer adds at the door join the order at their normal rate, so the
+            # delivery ledger bills them like any other line. ordered_quantity 0 marks them as extra.
+            pricing_entity = order.customer_profile or order.company
+            for row in rows.validated_data:
+                product = extras.get(row['product_id'])
+                if not product or row['delivered_quantity'] <= 0:
+                    continue
+                qty = row['delivered_quantity']
+                price = InvoicingService.resolve_item_unit_price(pricing_entity, product, qty)
+                OrderItem.objects.create(order=order, product=product, quantity=qty, price=price)
+                order.total_amount += price * qty
+                ordered[product.id] = 0
+            if extras:
+                order.save(update_fields=['total_amount'])
 
-        for item_data in items_payload:
-            pid = item_data.get('product_id')
-            delivered_qty = int(item_data.get('delivered_quantity', 0))
-            notes = item_data.get('discrepancy_notes', '')
-
-            # Match with order item ordered quantity
-            order_item = delivery.order.items.filter(product_id=pid).first()
-            ordered_qty = order_item.quantity if order_item else delivered_qty
-
-            d_item, _ = DeliveryItem.objects.update_or_create(
-                delivery=delivery,
-                product_id=pid,
-                defaults={
-                    'ordered_quantity': ordered_qty,
-                    'delivered_quantity': delivered_qty,
-                    'discrepancy_notes': notes,
-                }
-            )
-            saved_items.append(d_item)
+            for row in rows.validated_data:
+                if row['product_id'] not in ordered:
+                    continue  # an extra product sent with 0 delivered: nothing to record
+                d_item, _ = DeliveryItem.objects.update_or_create(
+                    delivery=delivery,
+                    product_id=row['product_id'],
+                    defaults={
+                        'delivered_quantity': row['delivered_quantity'],
+                        'discrepancy_notes': row['discrepancy_notes'],
+                    },
+                    # Set once, so a resend doesn't turn an extra product into an "ordered" one
+                    create_defaults={
+                        'ordered_quantity': ordered[row['product_id']],
+                        'delivered_quantity': row['delivered_quantity'],
+                        'discrepancy_notes': row['discrepancy_notes'],
+                    },
+                )
+                saved_items.append(d_item)
 
         return Response(DeliveryItemSerializer(saved_items, many=True).data)
 
@@ -375,6 +414,9 @@ class DeliveryPartnerViewSet(viewsets.ModelViewSet):
             driver_user = existing_profile.user
             existing_profile.role = 'delivery'
             existing_profile.save(update_fields=['role'])
+            # Adding a removed partner again turns their login back on
+            driver_user.is_active = True
+            driver_user.save(update_fields=['is_active'])
             if name:
                 parts = name.split(' ')
                 driver_user.first_name = parts[0]
@@ -408,6 +450,8 @@ class DeliveryPartnerViewSet(viewsets.ModelViewSet):
 
         if not is_owner and partner.user != user:
             raise PermissionDenied("You do not have permission to modify this delivery partner profile.")
+        if not is_owner and ('is_active' in self.request.data or 'phone' in self.request.data):
+            raise PermissionDenied("Only the owner can change a partner's phone number or account status.")
 
         # If owner updates is_active, sync user.is_active as well
         instance = serializer.save()
@@ -415,17 +459,34 @@ class DeliveryPartnerViewSet(viewsets.ModelViewSet):
             instance.user.is_active = serializer.validated_data['is_active']
             instance.user.save(update_fields=['is_active'])
 
+    def perform_destroy(self, instance):
+        if not user_is_owner(self.request.user):
+            raise PermissionDenied("Only the owner can remove delivery partners.")
+        user = instance.user
+        try:
+            with transaction.atomic():
+                instance.delete()
+                # Without this, a removed partner could still log in
+                if user and not user_is_owner(user):
+                    user.is_active = False
+                    user.save(update_fields=['is_active'])
+        except ProtectedError:
+            raise ValidationError({'detail': "This partner is still on a customer schedule. Choose another partner there first."})
+
 
 class DeliveryScheduleViewSet(viewsets.ModelViewSet):
     """
-    Route and delivery schedule management
+    Route and delivery schedule management.
+    Contains customer names and addresses: owners manage all, partners can only view their own.
     """
     queryset = DeliverySchedule.objects.all()
     serializer_class = DeliveryScheduleSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsOwnerOrReadOnly]
 
     def get_queryset(self):
         queryset = super().get_queryset()
+        if not user_is_owner(self.request.user):
+            queryset = queryset.filter(partner__user=self.request.user)
         status_param = self.request.query_params.get('status')
         date_param = self.request.query_params.get('date')
         if status_param:
