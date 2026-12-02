@@ -5,10 +5,11 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from rest_framework.exceptions import AuthenticationFailed
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
 from django.contrib.auth.models import User
 from django.db import transaction
-from .serializers import UserSerializer, RegisterSerializer, UserProfileUpdateSerializer
+from .permissions import IsOwnerUser, is_owner
+from .serializers import AccountSerializer, UserSerializer, UserProfileUpdateSerializer
 from .models import UserProfile
 from .otp_service import OtpProviderService
 from deliveries.models import DeliveryPartner
@@ -45,6 +46,7 @@ class RoleTokenObtainPairView(TokenObtainPairView):
     Owner login endpoint with strict role validation.
     """
     serializer_class = RoleTokenObtainPairSerializer
+    throttle_scope = 'login'
 
 
 # =====================================================================
@@ -60,6 +62,7 @@ class UnifiedRequestOtpView(APIView):
     Request: { "phone": "9876543210" } or { "mobile_number": "9876543210" }
     """
     permission_classes = [AllowAny]
+    throttle_scope = 'otp_send'
 
     def post(self, request):
         phone_input = request.data.get('phone') or request.data.get('mobile_number')
@@ -118,6 +121,7 @@ class UnifiedVerifyOtpView(APIView):
     Request: { "phone": "9876543210", "otp": "123456", "session_id": "optional" }
     """
     permission_classes = [AllowAny]
+    throttle_scope = 'otp_verify'
 
     def post(self, request):
         phone_input = request.data.get('phone') or request.data.get('mobile_number')
@@ -187,50 +191,25 @@ class UnifiedVerifyOtpView(APIView):
 # Dedicated Delivery Partner & Legacy Routes (Preserved for compatibility)
 # =====================================================================
 
-class DeliveryRequestOtpView(APIView):
-    permission_classes = [AllowAny]
-    def post(self, request):
-        return UnifiedRequestOtpView().post(request)
+class DeliveryRequestOtpView(UnifiedRequestOtpView):
+    pass
 
-class DeliveryVerifyOtpView(APIView):
-    permission_classes = [AllowAny]
-    def post(self, request):
-        return UnifiedVerifyOtpView().post(request)
+class DeliveryVerifyOtpView(UnifiedVerifyOtpView):
+    pass
 
-class SendOtpView(APIView):
-    permission_classes = [AllowAny]
+class SendOtpView(UnifiedRequestOtpView):
     def post(self, request):
-        phone_input = request.data.get('phone') or request.data.get('mobile_number')
-        if not phone_input:
-            return Response({'error': 'Phone number is required.'}, status=status.HTTP_400_BAD_REQUEST)
-        clean_mobile = OtpProviderService.clean_phone(phone_input)
-        if not clean_mobile or len(clean_mobile) != 10:
-            return Response({'error': 'Please enter a valid 10-digit mobile number.'}, status=status.HTTP_400_BAD_REQUEST)
+        response = super().post(request)
+        if response.status_code == status.HTTP_200_OK:
+            response.data['user_exists'] = True  # kept for older app versions; unregistered numbers get 404
+        return response
 
-        user_exists = UserProfile.objects.filter(phone=clean_mobile).exists()
-        result = OtpProviderService.send_otp(clean_mobile)
-        if result.get('success'):
-            return Response({
-                'success': True,
-                'message': result.get('message'),
-                'session_id': result.get('session_id'),
-                'cooldown_seconds': result.get('cooldown_seconds', 60),
-                'user_exists': user_exists,
-            }, status=status.HTTP_200_OK)
-        else:
-            return Response({
-                'success': False,
-                'error': result.get('message'),
-                'cooldown_seconds': result.get('cooldown_seconds', 0),
-            }, status=status.HTTP_429_TOO_MANY_REQUESTS if 'wait' in result.get('message', '').lower() else status.HTTP_400_BAD_REQUEST)
-
-class ResendOtpView(APIView):
-    permission_classes = [AllowAny]
-    def post(self, request):
-        return SendOtpView().post(request)
+class ResendOtpView(SendOtpView):
+    pass
 
 class VerifyOtpView(APIView):
     permission_classes = [AllowAny]
+    throttle_scope = 'otp_verify'
     def post(self, request):
         phone_input = request.data.get('phone') or request.data.get('mobile_number')
         otp_code = request.data.get('otp')
@@ -253,21 +232,15 @@ class VerifyOtpView(APIView):
             profile = UserProfile.objects.filter(phone=clean_mobile).select_related('user').first()
             if profile:
                 user = profile.user
+                if not user.is_active or DeliveryPartner.objects.filter(user=user, is_active=False).exists():
+                    return Response({'error': 'This account has been deactivated. Access denied.'}, status=status.HTTP_403_FORBIDDEN)
                 if target_role in ['owner', 'admin'] and profile.role != 'owner' and not (user.is_staff or user.is_superuser):
                     return Response({'error': 'This account is not authorized for Owner access.'}, status=status.HTTP_403_FORBIDDEN)
                 elif target_role in ['delivery', 'delivery_partner'] and profile.role != 'delivery':
                     return Response({'error': 'This account is not authorized for Delivery Partner access.'}, status=status.HTTP_403_FORBIDDEN)
             else:
-                if target_role in ['owner', 'admin', 'delivery', 'delivery_partner']:
-                    return Response({'error': f'No authorized {target_role} account found.'}, status=status.HTTP_403_FORBIDDEN)
-                username = f"user_{clean_mobile}"
-                counter = 1
-                base_username = username
-                while User.objects.filter(username=username).exists():
-                    username = f"{base_username}_{counter}"
-                    counter += 1
-                user = User.objects.create_user(username=username)
-                profile = UserProfile.objects.create(user=user, phone=clean_mobile, role='customer')
+                # Accounts are only created by the owner
+                return Response({'error': 'This mobile number is not registered. Please contact the business administrator.'}, status=status.HTTP_403_FORBIDDEN)
 
         refresh = RefreshToken.for_user(user)
         return Response({
@@ -278,29 +251,29 @@ class VerifyOtpView(APIView):
 
 
 # =====================================================================
-# User Registration and Profile
+# Accounts (owner) and Profile
 # =====================================================================
 
-class RegisterView(generics.CreateAPIView):
-    queryset = User.objects.all()
-    permission_classes = [AllowAny]
-    serializer_class = RegisterSerializer
+class AccountListView(generics.ListAPIView):
+    """GET /api/v1/accounts/users/ - every login (owner only)."""
+    queryset = User.objects.select_related('profile', 'customer_record').order_by('-is_active', 'username')
+    permission_classes = [IsAuthenticated, IsOwnerUser]
+    serializer_class = AccountSerializer
 
-    def create(self, request, *args, **kwargs):
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        user = serializer.save()
 
-        refresh = RefreshToken.for_user(user)
-        user_data = UserSerializer(user).data
+class AccountStatusView(generics.UpdateAPIView):
+    """PATCH /api/v1/accounts/users/<id>/ { "is_active": false } - turn a login on or off (owner only)."""
+    queryset = AccountListView.queryset
+    permission_classes = [IsAuthenticated, IsOwnerUser]
+    serializer_class = AccountSerializer
+    http_method_names = ['patch', 'options']
 
-        return Response({
-            'user': user_data,
-            'tokens': {
-                'refresh': str(refresh),
-                'access': str(refresh.access_token),
-            }
-        }, status=status.HTTP_201_CREATED)
+    def perform_update(self, serializer):
+        if is_owner(serializer.instance):
+            raise PermissionDenied("Owner logins can't be turned off here.")
+        with transaction.atomic():
+            user = serializer.save()
+            DeliveryPartner.objects.filter(user=user).update(is_active=user.is_active)
 
 
 class CurrentUserProfileView(APIView):

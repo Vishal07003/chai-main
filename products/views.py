@@ -1,6 +1,8 @@
 import os
 import uuid
+from PIL import Image
 from django.conf import settings
+from django.db.models import ProtectedError
 from rest_framework import viewsets, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -57,7 +59,11 @@ class ProductViewSet(viewsets.ModelViewSet):
             instance.is_available = False
             instance.save(update_fields=['is_available'])
         else:
-            instance.delete()
+            try:
+                instance.delete()
+            except ProtectedError:  # still used in a schedule or delivery record
+                instance.is_available = False
+                instance.save(update_fields=['is_available'])
 
 
 class ProductImageUploadView(APIView):
@@ -67,6 +73,9 @@ class ProductImageUploadView(APIView):
     """
     parser_classes = [MultiPartParser, FormParser]
     permission_classes = [IsAuthenticated, IsOwnerOrReadOnly]
+    FORMATS = ['JPEG', 'PNG', 'WEBP', 'GIF']
+    # MPO is a JPEG variant some phone cameras save; Pillow opens it as JPEG, then reports it as MPO
+    EXTENSIONS = {'JPEG': '.jpg', 'MPO': '.jpg', 'PNG': '.png', 'WEBP': '.webp', 'GIF': '.gif'}
 
     def post(self, request, *args, **kwargs):
         image_file = request.FILES.get('image') or request.FILES.get('file')
@@ -77,15 +86,19 @@ class ProductImageUploadView(APIView):
         if image_file.size > 10 * 1024 * 1024:
             return Response({'error': 'Image file size exceeds 10MB limit.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Check the content itself; the file name and type sent by the client can be anything
+        try:
+            with Image.open(image_file, formats=self.FORMATS) as img:
+                ext = self.EXTENSIONS[img.format]
+                img.verify()
+        except Exception:  # Pillow raises many different errors for damaged or unsafe files
+            return Response({'error': 'Please upload a JPG, PNG, WEBP or GIF image.'}, status=status.HTTP_400_BAD_REQUEST)
+
         # Create products media subdirectory if needed
         products_media_dir = os.path.join(settings.MEDIA_ROOT, 'products')
         os.makedirs(products_media_dir, exist_ok=True)
 
-        # Generate unique safe filename
-        ext = os.path.splitext(image_file.name)[1].lower()
-        if not ext or ext not in ['.jpg', '.jpeg', '.png', '.webp', '.gif']:
-            ext = '.jpg'
-
+        # Generate unique safe filename (chunks() below starts again from the beginning of the file)
         filename = f"prod_{uuid.uuid4().hex[:12]}{ext}"
         filepath = os.path.join(products_media_dir, filename)
 

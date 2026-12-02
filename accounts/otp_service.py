@@ -2,11 +2,14 @@ import os
 import re
 import secrets
 import hashlib
+import hmac
 import logging
+import urllib.error
 import urllib.request
 import urllib.parse
 import json
 from django.conf import settings
+from django.db.models import F
 from django.utils import timezone
 from datetime import timedelta
 from .models import OtpSession
@@ -29,6 +32,8 @@ class OtpProviderService:
     - Invalidates all previous OTP sessions for the phone on new dispatch.
     - Invalidates session immediately upon successful verification (single-use).
     """
+
+    MAX_CODES_PER_HOUR = 10  # per phone number
 
     @classmethod
     def get_api_key(cls) -> str:
@@ -54,12 +59,13 @@ class OtpProviderService:
 
     @classmethod
     def is_mock_mode(cls) -> bool:
+        # Only the setting decides (debug/tests only). A missing API key must never turn on the fixed codes.
+        return settings.OTP_MOCK_MODE
+
+    @classmethod
+    def has_api_key(cls) -> bool:
         key = cls.get_api_key()
-        return (
-            getattr(settings, 'OTP_MOCK_MODE', False)
-            or not key
-            or key in ['your-otp-api-key-here', 'your-twofactor-api-key-here']
-        )
+        return bool(key) and not key.startswith('your-')  # 'your-...' is the .env.example placeholder
 
     @classmethod
     def clean_phone(cls, phone: str) -> str:
@@ -103,11 +109,27 @@ class OtpProviderService:
                 'cooldown_seconds': remaining,
             }
 
-        expiry_minutes = getattr(settings, 'OTP_EXPIRY_MINUTES', 5)
-        expires_at = timezone.now() + timedelta(minutes=expiry_minutes)
+        api_key = cls.get_api_key()
+        if not cls.is_mock_mode() and not cls.has_api_key():
+            logger.error("[OTP Service] TWOFACTOR_API_KEY is not set, so no OTP can be sent.")
+            return {'success': False, 'message': 'SMS login is not available right now. Please contact support.'}
 
-        # Invalidate any prior active unverified OTP sessions for this phone
-        OtpSession.objects.filter(phone=clean_mobile, is_verified=False).delete()
+        # Each new code allows 5 more guesses, so limit codes per phone as well
+        now = timezone.now()
+        sessions = OtpSession.objects.filter(phone=clean_mobile)
+        if sessions.filter(created_at__gt=now - timedelta(hours=1)).count() >= cls.MAX_CODES_PER_HOUR:
+            return {
+                'success': False,
+                'message': 'Too many OTP requests. Please wait and try again later.',
+                'cooldown_seconds': cooldown_sec,
+            }
+
+        expiry_minutes = getattr(settings, 'OTP_EXPIRY_MINUTES', 5)
+        expires_at = now + timedelta(minutes=expiry_minutes)
+
+        # Expire earlier codes for this phone; they are kept for an hour only to count requests
+        sessions.filter(created_at__lte=now - timedelta(hours=1)).delete()
+        sessions.filter(is_verified=False).update(expires_at=now)
 
         # Generate fresh 6-digit OTP
         raw_otp = cls.generate_secure_otp()
@@ -115,7 +137,7 @@ class OtpProviderService:
 
         if cls.is_mock_mode():
             # Mock mode (unit test or local environment without 2Factor credentials)
-            session_id = f"mock-session-{int(timezone.now().timestamp())}-{clean_mobile}"
+            session_id = f"mock-session-{secrets.token_hex(8)}-{clean_mobile}"
             OtpSession.objects.create(
                 phone=clean_mobile,
                 session_id=session_id,
@@ -131,7 +153,6 @@ class OtpProviderService:
             }
 
         # Live 2Factor.in SMS integration - STRICTLY SMS ENDPOINT ONLY
-        api_key = cls.get_api_key()
         base_url = cls.get_provider_base_url()
         template = cls.get_sms_template()
 
@@ -224,21 +245,24 @@ class OtpProviderService:
         if session.is_expired:
             return {'success': False, 'message': 'This OTP has expired. Please request a new code.'}
 
-        # Increment attempt counter
-        session.attempts += 1
-        session.save(update_fields=['attempts'])
+        # Count the attempt in the database, so parallel requests cannot get extra guesses
+        counted = OtpSession.objects.filter(
+            pk=session.pk, is_verified=False, attempts__lt=F('max_attempts'),
+        ).update(attempts=F('attempts') + 1)
+        if not counted:
+            return {'success': False, 'message': 'Maximum verification attempts exceeded. Please request a new OTP.'}
+        session.refresh_from_db()
 
         # Verify against SHA-256 hash
-        input_hash = cls.hash_otp(clean_otp)
-        is_hash_match = (session.otp_hash == input_hash)
+        is_hash_match = hmac.compare_digest(session.otp_hash or '', cls.hash_otp(clean_otp))
         # Mock mode fallback code for test environments
         is_mock_match = cls.is_mock_mode() and (clean_otp in ['123456', '999999'])
 
         if is_hash_match or is_mock_match:
-            # Single-use: invalidate session on successful verification
-            session.is_verified = True
-            session.save(update_fields=['is_verified'])
-            return {'success': True, 'message': 'OTP verified successfully.'}
+            # Single-use: only one request can mark the code as used
+            if OtpSession.objects.filter(pk=session.pk, is_verified=False).update(is_verified=True):
+                return {'success': True, 'message': 'OTP verified successfully.'}
+            return {'success': False, 'message': 'Invalid or expired OTP session. Please request a new code.'}
 
         remaining_attempts = max(0, session.max_attempts - session.attempts)
         if remaining_attempts == 0:

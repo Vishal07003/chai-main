@@ -1,4 +1,5 @@
 import logging
+import secrets
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -7,10 +8,36 @@ from rest_framework.exceptions import ValidationError, PermissionDenied
 from django.db import models, transaction
 from django.db.models import Q, Sum, Count
 from django.utils import timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from django.http import HttpResponse
 
 logger = logging.getLogger(__name__)
+
+
+def parse_money(value, field, message='Valid amount is required.'):
+    """Returns a Decimal, rejecting text, NaN and Infinity (which Decimal() accepts) and negative values."""
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        raise ValidationError({field: message})
+    if not amount.is_finite():
+        raise ValidationError({field: message})
+    if amount < 0:
+        raise ValidationError({field: 'Amount cannot be negative.'})
+    return amount
+
+
+def parse_year_month(params):
+    """Reads ?year=&month= (default: this month)."""
+    now = timezone.now()
+    try:
+        year, month = int(params.get('year', now.year)), int(params.get('month', now.month))
+    except ValueError:
+        raise ValidationError({'detail': 'year and month must be valid integers.'})
+    if not (2000 <= year <= 9998 and 1 <= month <= 12):
+        raise ValidationError({'detail': 'year or month is out of range.'})
+    return year, month
+
 
 class PassthroughPdfRenderer(BaseRenderer):
     """
@@ -80,7 +107,11 @@ from .pdf_generator import generate_invoice_pdf, generate_payment_receipt_pdf
 from .ledger_service import LedgerService
 from .payment_service import PaymentAllocationService
 from .draft_service import DraftBillingService
+from accounts.models import UserProfile
 from accounts.permissions import IsOwnerUser, CustomerDirectoryPermission
+from accounts.serializers import CustomerLoginSerializer
+from deliveries.views import OptionalPagination
+from django.contrib.auth.models import User
 
 class CompanyViewSet(viewsets.ModelViewSet):
     """
@@ -121,9 +152,7 @@ class CompanyViewSet(viewsets.ModelViewSet):
           Closing Balance = Opening Balance + Invoices + Debit Adjustments - Payments - Credit Adjustments
         """
         company = self.get_object()
-        now = timezone.now()
-        year = int(request.query_params.get('year', now.year))
-        month = int(request.query_params.get('month', now.month))
+        year, month = parse_year_month(request.query_params)
 
         statement = LedgerService.get_monthly_statement(company=company, year=year, month=month)
         return Response(statement)
@@ -143,10 +172,7 @@ class CompanyViewSet(viewsets.ModelViewSet):
         ref_no = request.data.get('reference_number', '')
         notes = request.data.get('notes', f"Collection for {company.name}")
 
-        try:
-            amount = Decimal(str(amount_val))
-        except (ValueError, TypeError):
-            raise ValidationError({'amount': 'Valid payment amount is required.'})
+        amount = parse_money(amount_val, 'amount', 'Valid payment amount is required.')
 
         if amount <= Decimal('0.00'):
             raise ValidationError({'amount': 'Payment amount must be greater than zero.'})
@@ -201,10 +227,7 @@ class CompanyViewSet(viewsets.ModelViewSet):
         if not reason:
             raise ValidationError({'reason': "Reason is required for audit history."})
 
-        try:
-            amount = Decimal(str(amount_val))
-        except (ValueError, TypeError):
-            raise ValidationError({'amount': 'Valid amount is required.'})
+        amount = parse_money(amount_val, 'amount')
 
         if amount <= Decimal('0.00'):
             raise ValidationError({'amount': 'Amount must be greater than zero.'})
@@ -251,8 +274,9 @@ class CustomerViewSet(viewsets.ModelViewSet):
     - List customer records with aggregated bills and totals
     - View customer invoices & collect direct payments
     """
-    queryset = Customer.objects.all().order_by('-created_at')
+    queryset = Customer.objects.select_related('user').order_by('-created_at')
     serializer_class = CustomerSerializer
+    pagination_class = OptionalPagination
     # Was IsAuthenticated only: any account could read balances and edit/delete customers.
     permission_classes = [permissions.IsAuthenticated, CustomerDirectoryPermission]
 
@@ -280,12 +304,65 @@ class CustomerViewSet(viewsets.ModelViewSet):
         serializer = InvoiceDetailSerializer(invoices, many=True)
         return Response(serializer.data)
 
+    def perform_destroy(self, instance):
+        user = instance.user
+        try:
+            with transaction.atomic():
+                instance.delete()
+                if user:
+                    user.is_active = False
+                    user.save(update_fields=['is_active'])
+        except models.ProtectedError:
+            raise ValidationError({'detail': "This customer has payments, so they can't be deleted."})
+
+    @action(detail=True, methods=['post', 'patch'])
+    def login(self, request, pk=None):
+        """
+        The customer's login (owner only, see CustomerDirectoryPermission). There is no public sign-up.
+        POST  { "username": "sharma-tea", "password": "optional" }: create the login, or change its user ID
+              and/or password. With no password, a new one is made. The password is shown only in this reply.
+        PATCH { "is_active": false }: turn the login off or on.
+        """
+        customer = self.get_object()
+        user = customer.user
+
+        if request.method == 'PATCH':
+            active = request.data.get('is_active')
+            if not user:
+                raise ValidationError({'detail': 'This customer has no login yet.'})
+            if not isinstance(active, bool):
+                raise ValidationError({'is_active': 'Must be true or false.'})
+            user.is_active = active
+            user.save(update_fields=['is_active'])
+            return Response({'login_id': user.username, 'login_active': user.is_active})
+
+        serializer = CustomerLoginSerializer(user, data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        # No characters that look alike (0/o, 1/l/i), so it is easy to read out over the phone
+        password = data.get('password') or ''.join(
+            secrets.choice('abcdefghjkmnpqrstuvwxyz23456789') for _ in range(10))
+        with transaction.atomic():
+            created = user is None
+            if created:
+                user = User(first_name=customer.name[:150])
+            user.username = data.get('username') or user.username
+            user.set_password(password)
+            user.save()
+            if created:
+                UserProfile.objects.create(user=user, role='customer')
+                customer.user = user
+                customer.save(update_fields=['user'])
+        return Response(
+            {'login_id': user.username, 'login_active': user.is_active, 'password': password},
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
     @action(detail=True, methods=['get'])
     def summary(self, request, pk=None):
         customer = self.get_object()
         invoices = customer.invoices.exclude(status='void')
         total_billed = invoices.aggregate(s=Sum('grand_total'))['s'] or Decimal('0.00')
-        total_paid = customer.payments.aggregate(s=Sum('amount'))['s'] or Decimal('0.00')
+        total_paid = customer.payments.filter(is_reversed=False).aggregate(s=Sum('amount'))['s'] or Decimal('0.00')
         pending = sum(inv.pending_amount for inv in invoices)
         last_invoice = invoices.order_by('-created_at').first()
 
@@ -309,9 +386,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
         Params: ?year=YYYY&month=M (defaults to current month)
         """
         customer = self.get_object()
-        now = timezone.now()
-        year = int(request.query_params.get('year', now.year))
-        month = int(request.query_params.get('month', now.month))
+        year, month = parse_year_month(request.query_params)
 
         statement = LedgerService.get_customer_statement(customer=customer, year=year, month=month)
         return Response(statement)
@@ -476,7 +551,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
             customer=customer,
             product_id=product_id,
             defaults={
-                'custom_price': Decimal(str(custom_price)),
+                'custom_price': parse_money(custom_price, 'custom_price'),
                 'is_active': True,
             }
         )
@@ -492,10 +567,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
         method = request.data.get('method', 'cash').lower()
         notes = request.data.get('notes', f"Customer collection for {customer.name}")
 
-        try:
-            amount = Decimal(str(amount_val))
-        except (ValueError, TypeError):
-            raise ValidationError({'amount': 'Valid payment amount is required.'})
+        amount = parse_money(amount_val, 'amount', 'Valid payment amount is required.')
 
         if amount <= Decimal('0.00'):
             raise ValidationError({'amount': 'Payment amount must be greater than zero.'})
@@ -548,6 +620,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
     """
     queryset = Invoice.objects.select_related('customer', 'company', 'order').prefetch_related('items', 'payments', 'allocations', 'audit_logs').all().order_by('-created_at')
     permission_classes = [permissions.IsAuthenticated, IsOwnerUser]  # was open to any account
+    pagination_class = OptionalPagination
 
     def get_serializer_class(self):
         if self.action == 'create':
@@ -668,7 +741,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
                         raise ValidationError({'items': 'Product quantities must be positive.'})
 
                     if 'unit_price' in it:
-                        u_price = Decimal(str(it['unit_price']))
+                        u_price = parse_money(it['unit_price'], 'items')
                     elif p_obj:
                         u_price = p_obj.price
                     else:
@@ -696,10 +769,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
 
             # 3. Update discount
             if 'discount_amount' in data:
-                disc_val = Decimal(str(data['discount_amount']))
-                if disc_val < Decimal('0.00'):
-                    raise ValidationError({'discount_amount': 'Discount amount cannot be negative.'})
-                locked_invoice.discount_amount = disc_val
+                locked_invoice.discount_amount = parse_money(data['discount_amount'], 'discount_amount')
 
             # 4. Update notes & due_date
             if 'notes' in data:
@@ -814,10 +884,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         notes = request.data.get('notes', '')
         ref_no = request.data.get('reference_number', '')
 
-        try:
-            amount = Decimal(str(amount_str))
-        except (ValueError, TypeError):
-            raise ValidationError({'amount': 'Valid payment amount is required.'})
+        amount = parse_money(amount_str, 'amount', 'Valid payment amount is required.')
 
         if amount <= Decimal('0.00'):
             raise ValidationError({'amount': 'Payment amount must be greater than zero.'})
@@ -1156,6 +1223,7 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = Payment.objects.all().select_related('customer', 'company', 'invoice').prefetch_related('allocations__invoice')
     serializer_class = PaymentSerializer
     permission_classes = [permissions.IsAuthenticated, IsOwnerUser]
+    pagination_class = OptionalPagination
 
     def get_queryset(self):
         queryset = super().get_queryset()
@@ -1227,7 +1295,9 @@ class CustomerDeliveryRecordViewSet(viewsets.ModelViewSet):
     - Owners: View all customer delivery records, filter by date/customer/partner/is_billed.
     - Owners: Correct delivered quantities/rates via audited correction endpoint.
     - Delivery Partners: View their own confirmed delivered records.
+    Records are billing data: no PUT/PATCH, so every change goes through the audited `correct` action.
     """
+    http_method_names = ['get', 'post', 'delete', 'head', 'options']
     permission_classes = [permissions.IsAuthenticated]
     queryset = CustomerDeliveryRecord.objects.select_related(
         'customer', 'delivery', 'order', 'product', 'delivery_partner'
@@ -1302,7 +1372,7 @@ class CustomerDeliveryRecordViewSet(viewsets.ModelViewSet):
 
         try:
             qty_int = int(quantity)
-            rate_dec = Decimal(str(rate))
+            rate_dec = parse_money(rate, 'rate')
             from billing.delivery_ledger_service import DeliveryLedgerService
             correction = DeliveryLedgerService.correct_delivery_record(
                 record=record,

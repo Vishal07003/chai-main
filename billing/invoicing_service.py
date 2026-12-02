@@ -75,7 +75,7 @@ class InvoicingService:
             company = locked_order.company
             customer = locked_order.customer_profile
             customer_name = customer.name if customer else (company.name if company else (locked_order.customer.get_full_name() or locked_order.customer.username))
-            customer_phone = customer.phone if customer else (company.phone if company else (getattr(locked_order.customer.profile, 'phone', '') if hasattr(locked_order.customer, 'profile') else ''))
+            customer_phone = customer.phone if customer else (company.phone if company else (getattr(getattr(locked_order.customer, 'profile', None), 'phone', '') or ''))
 
             date_str = timezone.now().strftime('%Y%m%d')
             # Generate unique invoice number by finding max suffix

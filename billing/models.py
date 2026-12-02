@@ -81,6 +81,8 @@ class Customer(HindiAutoFillMixin, models.Model):
         help_text="Day of month (1-31) when customer monthly billing cycle starts"
     )
     company = models.ForeignKey('Company', on_delete=models.SET_NULL, null=True, blank=True, related_name='individual_contacts')
+    # The login the owner created for this customer
+    user = models.OneToOneField(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='customer_record')
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

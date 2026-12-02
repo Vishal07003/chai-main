@@ -10,13 +10,27 @@ class UserProfile(models.Model):
     )
 
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='profile')
-    phone = models.CharField(max_length=15, unique=True)
+    # Empty for customer logins: the owner gives them a user ID and password instead of phone login
+    phone = models.CharField(max_length=15, unique=True, null=True, blank=True)
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='customer')
     address = models.TextField(blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
         return f"{self.user.username} ({self.role})"
+
+
+def trusted_user_for_phone(phone):
+    """
+    The account that may see records of the customer with this phone, or None.
+    Password sign-up never proves the phone belongs to the person, so those customer accounts don't count.
+    Customer accounts created by OTP login have no password, and their phone is proven.
+    """
+    profile = UserProfile.objects.filter(phone=phone).select_related('user').first() if phone else None
+    if not profile or (profile.role == 'customer' and profile.user.has_usable_password()):
+        return None
+    return profile.user
+
 
 class OtpSession(models.Model):
     """

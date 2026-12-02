@@ -1,3 +1,6 @@
+import datetime
+import logging
+from zoneinfo import ZoneInfo
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -25,7 +28,10 @@ from .serializers import (
 )
 from billing.invoicing_service import InvoicingService
 from billing.serializers import InvoiceDetailSerializer
-from accounts.permissions import IsOwnerUser
+from accounts.permissions import IsOwnerOrReadOnly, IsOwnerUser
+from deliveries.views import OptionalPagination
+
+logger = logging.getLogger(__name__)
 
 class OrderViewSet(viewsets.ModelViewSet):
     """
@@ -37,6 +43,7 @@ class OrderViewSet(viewsets.ModelViewSet):
     """
     queryset = Order.objects.all()
     permission_classes = [permissions.IsAuthenticated]
+    pagination_class = OptionalPagination
 
     ALLOWED_TRANSITIONS = {
         'pending': ['accepted', 'cancelled'],
@@ -77,6 +84,25 @@ class OrderViewSet(viewsets.ModelViewSet):
                 queryset = queryset.filter(company_id=company_id)
             if customer_id:
                 queryset = queryset.filter(Q(customer_profile_id=customer_id) | Q(customer_id=customer_id))
+            search = self.request.query_params.get('search', '').strip()
+            if search:
+                match = (Q(customer_profile__name__icontains=search) | Q(customer_profile__phone__icontains=search)
+                         | Q(company__name__icontains=search))
+                number = search.upper().removeprefix('ORD-').lstrip('#')
+                if number.isascii() and number.isdigit() and len(number) < 10:
+                    match |= Q(id=int(number))
+                queryset = queryset.filter(match)
+            if self.request.query_params.get('date'):
+                # Orders for one day in India: the delivery date, or the order date when none is set
+                try:
+                    day = datetime.date.fromisoformat(self.request.query_params['date'])
+                except ValueError:
+                    raise ValidationError({'date': 'Use the format YYYY-MM-DD.'})
+                start = datetime.datetime.combine(day, datetime.time.min, tzinfo=ZoneInfo('Asia/Kolkata'))
+                queryset = queryset.filter(
+                    Q(scheduled_delivery_date=day) |
+                    Q(scheduled_delivery_date__isnull=True, created_at__gte=start,
+                      created_at__lt=start + datetime.timedelta(days=1)))
             if unbilled_param in ('true', '1', 'True'):
                 # Filter for orders that have NO invoice and NO order_billing
                 queryset = queryset.filter(invoice__isnull=True, order_billing__isnull=True)
@@ -90,7 +116,8 @@ class OrderViewSet(viewsets.ModelViewSet):
                 Q(recurring_execution__recurring_order__delivery_partner__user=user)
             ).distinct()
 
-        return queryset.filter(customer=user)
+        # Their own orders, plus orders the owner placed for them
+        return queryset.filter(Q(customer=user) | Q(customer_profile__user=user))
 
     def perform_update(self, serializer):
         user = self.request.user
@@ -100,6 +127,8 @@ class OrderViewSet(viewsets.ModelViewSet):
 
         if 'customer' in self.request.data:
             raise PermissionDenied("Order customer cannot be reassigned.")
+        if not is_owner and ('customer_profile' in self.request.data or 'company' in self.request.data):
+            raise PermissionDenied("Only the owner can change who an order is billed to.")
 
         # Prevent editing of delivered or cancelled orders
         if instance.status in ('delivered', 'cancelled'):
@@ -373,11 +402,12 @@ class OrderViewSet(viewsets.ModelViewSet):
         return Response(InvoiceDetailSerializer(invoice).data, status=status.HTTP_201_CREATED)
 
 
-class PriceOverrideRequestViewSet(viewsets.ModelViewSet):
+class PriceOverrideRequestViewSet(viewsets.ReadOnlyModelViewSet):
     """
     Owner-Only Discount and Price Override approval queue:
     - View pending requests
     - Approve or reject with review notes
+    Read-only apart from `review`, so a requester cannot approve or change their own request.
     """
     queryset = PriceOverrideRequest.objects.select_related('order', 'product', 'requested_by', 'reviewed_by').all().order_by('-created_at')
     serializer_class = PriceOverrideRequestSerializer
@@ -431,7 +461,8 @@ class RecurringOrderViewSet(viewsets.ModelViewSet):
     queryset = RecurringOrder.objects.select_related(
         'customer', 'customer_profile', 'company', 'delivery_partner'
     ).prefetch_related('items__product', 'executions').order_by('-created_at')
-    permission_classes = [permissions.IsAuthenticated]
+    # Templates set customers and prices and create orders, so only the owner may change or run them
+    permission_classes = [permissions.IsAuthenticated, IsOwnerOrReadOnly]
 
     def get_serializer_class(self):
         if self.action in ('create', 'update', 'partial_update'):
@@ -446,7 +477,7 @@ class RecurringOrderViewSet(viewsets.ModelViewSet):
         is_owner = user.is_staff or user.is_superuser or (hasattr(user, 'profile') and user.profile.role == 'owner')
         qs = self.queryset
         if not is_owner:
-            qs = qs.filter(customer=user)
+            qs = qs.filter(Q(customer=user) | Q(customer_profile__user=user))
 
         # Filters: customer, is_paused
         cust_id = self.request.query_params.get('customer')
@@ -788,33 +819,11 @@ class DailyDeliveryScheduleViewSet(viewsets.ModelViewSet):
         if not slots_data:
             raise ValidationError({'slots': 'At least one slot must be provided.'})
 
-        # Same product twice at the same time is invalid; several products per time are fine.
-        keys = [(s.get('delivery_time', '')[:5], s.get('product_id')) for s in slots_data]
-        if len(keys) != len(set(keys)):
-            raise ValidationError({'slots': 'Each product can be added only once per delivery time.'})
-
-        from products.models import Product
-        product_ids = [s.get('product_id') for s in slots_data]
-        products = {p.id: p for p in Product.objects.filter(id__in=product_ids)}
-
-        with transaction.atomic():
-            schedule.slots.all().delete()
-            for s in slots_data:
-                pid = s.get('product_id')
-                if pid not in products:
-                    raise ValidationError({'slots': f"Product {pid} does not exist."})
-                prod = products[pid]
-                time_str = s.get('delivery_time')
-                qty = int(s.get('quantity', 1))
-                uprice = Decimal(str(s.get('unit_price') or prod.price or '0.00'))
-
-                DailyDeliveryScheduleSlot.objects.create(
-                    schedule=schedule,
-                    delivery_time=time_str,
-                    product=prod,
-                    quantity=qty,
-                    unit_price=uprice
-                )
+        # Same checks and price rules as editing the schedule itself
+        serializer = DailyDeliveryScheduleWriteSerializer(
+            schedule, data={'slots': slots_data}, partial=True, context=self.get_serializer_context())
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
 
         if not is_owner and is_assigned_driver:
             try:

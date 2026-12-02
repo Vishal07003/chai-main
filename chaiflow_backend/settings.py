@@ -8,24 +8,37 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Detect test runner execution
-TESTING = 'test' in sys.argv
+TESTING = sys.argv[1:2] == ['test']
 
 # Load environment variables from .env file
 load_dotenv(BASE_DIR / '.env')
 
+
+def secret_from_env(name):
+    """Returns a secret, treating the placeholder copied from .env.example as not set."""
+    value = os.getenv(name, '')
+    return '' if value.startswith('your-') else value
+
+
+# SECURITY WARNING: debug is off unless explicitly turned on. Never turn it on in production!
+DEBUG = os.getenv('DJANGO_DEBUG', 'False') == 'True'
+
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.getenv('DJANGO_SECRET_KEY')
+SECRET_KEY = secret_from_env('DJANGO_SECRET_KEY')
 if not SECRET_KEY:
-    if os.getenv('DJANGO_DEBUG', 'True') == 'False':
-        raise RuntimeError("DJANGO_SECRET_KEY environment variable is not set!")
+    if not (DEBUG or TESTING):
+        raise RuntimeError("DJANGO_SECRET_KEY is not set! (For local development, set DJANGO_DEBUG=True.)")
     SECRET_KEY = 'django-insecure-dev-only-secret-key-change-in-production'
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.getenv('DJANGO_DEBUG', 'True') == 'True'
-
-# ALLOWED_HOSTS parsed from environment or defaults for local/mobile dev
-allowed_hosts_env = os.getenv('DJANGO_ALLOWED_HOSTS', '*')
+# Any host is allowed only in debug; production must list its own hostnames
+allowed_hosts_env = os.getenv('DJANGO_ALLOWED_HOSTS', '*' if DEBUG else '')
 ALLOWED_HOSTS = [h.strip() for h in allowed_hosts_env.split(',') if h.strip()]
+if not (DEBUG or TESTING) and (not ALLOWED_HOSTS or '*' in ALLOWED_HOSTS):
+    raise RuntimeError("DJANGO_ALLOWED_HOSTS must list the server's real hostnames (not '*') in production!")
+
+# Admin login cookies are only sent over HTTPS in production
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
 
 # Application definition
 INSTALLED_APPS = [
@@ -81,11 +94,22 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'chaiflow_backend.wsgi.application'
 
+# The database and uploaded photos. Docker points this at a folder outside the container.
+DATA_DIR = Path(os.getenv('DATA_DIR') or BASE_DIR)
+
 # Database
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+        'NAME': DATA_DIR / 'db.sqlite3',
+        'OPTIONS': {
+            # Wait for another write to finish, instead of failing with "database is locked"
+            'timeout': 20,
+            # Take the write lock when a transaction starts (SQLite ignores select_for_update)
+            'transaction_mode': 'IMMEDIATE',
+            # Reading still works during a write
+            'init_command': 'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;',
+        },
     }
 }
 
@@ -115,7 +139,7 @@ USE_TZ = True
 STATIC_URL = 'static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 MEDIA_URL = 'media/'
-MEDIA_ROOT = BASE_DIR / 'media'
+MEDIA_ROOT = DATA_DIR / 'media'
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
@@ -127,10 +151,25 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
     ),
+    # Per-IP limits for views that set throttle_scope. Kept generous because mobile networks share IPs.
+    # ponytail: counted per server process (local memory cache); use a shared cache if that gets too loose.
+    'DEFAULT_THROTTLE_CLASSES': ('rest_framework.throttling.ScopedRateThrottle',),
+    'DEFAULT_THROTTLE_RATES': {
+        scope: None if TESTING else rate for scope, rate in {
+            'otp_send': '30/hour', 'otp_verify': '60/hour', 'login': '30/hour',
+        }.items()
+    },
+    # Number of reverse proxies in front of Django. Without it, clients can fake their IP (X-Forwarded-For).
+    'NUM_PROXIES': int(os.environ['NUM_PROXIES']) if os.getenv('NUM_PROXIES') else None,
 }
 
+# Behind the reverse proxy, trust its header that says the visitor used HTTPS
+# (so photo links start with https:// and admin login works)
+if REST_FRAMEWORK['NUM_PROXIES']:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
 # Simple JWT Configuration for Mobile App Auth
-jwt_signing_key = os.getenv('JWT_SIGNING_KEY')
+jwt_signing_key = secret_from_env('JWT_SIGNING_KEY')
 if not jwt_signing_key:
     if TESTING:
         jwt_signing_key = 'test-jwt-signing-key-for-unit-tests-only'
@@ -166,7 +205,10 @@ OTP_PROVIDER_BASE_URL = os.getenv('OTP_PROVIDER_BASE_URL', 'https://2factor.in/A
 OTP_SMS_TEMPLATE = os.getenv('OTP_SMS_TEMPLATE', '')
 OTP_EXPIRY_MINUTES = int(os.getenv('OTP_EXPIRY_MINUTES', '5'))
 OTP_RESEND_COOLDOWN_SECONDS = int(os.getenv('OTP_RESEND_COOLDOWN_SECONDS', '60'))
-OTP_MOCK_MODE = TESTING or os.getenv('OTP_MOCK_MODE', 'False' if TWOFACTOR_API_KEY else 'True').lower() in ('true', '1', 'yes')
+# Mock mode accepts fixed codes for ANY account, so it can never be on in production
+OTP_MOCK_MODE = TESTING or (
+    DEBUG and os.getenv('OTP_MOCK_MODE', 'False' if TWOFACTOR_API_KEY else 'True').lower() in ('true', '1', 'yes')
+)
 
 # CORS Configuration
 if DEBUG:

@@ -89,6 +89,8 @@ class CustomerSerializer(serializers.ModelSerializer):
     is_defaulter = serializers.SerializerMethodField()
     has_overdue = serializers.SerializerMethodField()
     custom_prices = CustomerProductPriceSerializer(many=True, read_only=True)
+    login_id = serializers.CharField(source='user.username', read_only=True, default=None)
+    login_active = serializers.BooleanField(source='user.is_active', read_only=True, default=False)
 
     class Meta:
         model = Customer
@@ -96,7 +98,7 @@ class CustomerSerializer(serializers.ModelSerializer):
             'id', 'name', 'name_hi', 'phone', 'address', 'address_hi', 'billing_cycle_day', 'created_at',
             'total_bills', 'total_billed_amount', 'total_paid_amount', 'total_pending_amount',
             'is_defaulter', 'has_overdue',
-            'custom_prices'
+            'custom_prices', 'login_id', 'login_active'
         ]
         read_only_fields = ['id', 'created_at', 'total_bills', 'total_billed_amount', 'total_paid_amount', 'total_pending_amount', 'is_defaulter', 'has_overdue', 'custom_prices']
 

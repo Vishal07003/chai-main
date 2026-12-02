@@ -86,6 +86,13 @@ class NotificationService:
             logger.info(f"[SMS Mock Send] To: +91{clean_mobile} | Message: {message}")
             return True
 
+        if not OtpProviderService.has_api_key():
+            log_entry.status = 'failed'
+            log_entry.error_message = 'TWOFACTOR_API_KEY is not set.'
+            log_entry.save(update_fields=['status', 'error_message'])
+            logger.error("[SMS Notification] TWOFACTOR_API_KEY is not set, so the SMS was not sent.")
+            return False
+
         # Live 2Factor Transactional SMS endpoint
         # Uses ADDON_SERVICES/SEND/TSMS or direct SMS endpoint
         try:

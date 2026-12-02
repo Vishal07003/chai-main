@@ -42,7 +42,7 @@ class IsOwnerOrReadOnly(permissions.BasePermission):
 
 
 
-def _is_owner(user):
+def is_owner(user):
     return bool(
         user.is_staff or user.is_superuser or
         (hasattr(user, 'profile') and user.profile.role == 'owner')
@@ -59,7 +59,7 @@ class CustomerDirectoryPermission(permissions.BasePermission):
         user = request.user
         if not (user and user.is_authenticated):
             return False
-        if _is_owner(user):
+        if is_owner(user):
             return True
         is_delivery = hasattr(user, 'profile') and user.profile.role == 'delivery'
         return is_delivery and request.method in permissions.SAFE_METHODS and view.action in ('list', 'retrieve')

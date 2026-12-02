@@ -1,8 +1,8 @@
 from django.contrib import admin
-from django.urls import path, include
+from django.urls import path, re_path, include
 from django.http import JsonResponse
 from django.conf import settings
-from django.conf.urls.static import static
+from django.views.static import serve
 from rest_framework_simplejwt.views import TokenRefreshView
 from accounts.views import (
     RoleTokenObtainPairView,
@@ -12,11 +12,24 @@ from accounts.views import (
     DeliveryVerifyOtpView,
 )
 
+def panel(request, path='index.html'):
+    """The owner panel (plain files in panel/). It has no data of its own: everything comes from the API."""
+    response = serve(request, path or 'index.html', document_root=settings.BASE_DIR / 'panel')
+    # Only the panel's own code can run, so even a bug that let HTML through could not run a script
+    response['Content-Security-Policy'] = (
+        "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; "
+        "img-src 'self' http: https:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+    response['Cache-Control'] = 'no-cache'  # check for a new version each time
+    return response
+
+
 def health_check(request):
     return JsonResponse({'status': 'ok', 'service': 'chaiflow_api'})
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('panel/', panel, name='panel'),
+    path('panel/<path:path>', panel),
     path('api/v1/', health_check, name='api_health_check'),
 
     # Single canonical declaration of JWT Authentication with strict role validation
@@ -40,7 +53,10 @@ urlpatterns = [
     path('api/v1/billing/', include('billing.urls')),
     path('api/v1/notifications/', include('notifications.urls')),
     path('api/v1/reports/', include('reports.urls')),
-]
 
-if settings.DEBUG or True:
-    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+    # Product photos. Django's static() helper does nothing when DEBUG is off, so they would not load.
+    # ponytail: fine for a few photos; let nginx serve /media/ if traffic grows.
+    re_path(r'^media/(?P<path>.*)$', serve, {'document_root': settings.MEDIA_ROOT}),
+    # Django admin's styles (made by collectstatic)
+    re_path(r'^static/(?P<path>.*)$', serve, {'document_root': settings.STATIC_ROOT}),
+]

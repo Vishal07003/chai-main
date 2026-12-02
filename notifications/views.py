@@ -1,4 +1,4 @@
-from rest_framework import viewsets, permissions, status
+from rest_framework import mixins, viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from django.db.models import Q
@@ -32,8 +32,9 @@ class DeviceTokenViewSet(viewsets.ModelViewSet):
         return Response({'error': 'Token required'}, status=status.HTTP_400_BAD_REQUEST)
 
 
-class NotificationLogViewSet(viewsets.ModelViewSet):
+class NotificationLogViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSet):
     """
+    Only the server creates notifications (a user could otherwise post fake ones to the owner).
     Role-based Notification History & Delivery Status.
     Owner sees owner notifications and system logs.
     Delivery Partner sees delivery assignments and alerts.

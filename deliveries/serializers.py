@@ -1,3 +1,4 @@
+import math
 from rest_framework import serializers
 from .models import (
     Delivery,
@@ -34,6 +35,27 @@ class DeliveryLocationLogSerializer(serializers.ModelSerializer):
         model = DeliveryLocationLog
         fields = ['id', 'delivery', 'driver', 'latitude', 'longitude', 'accuracy', 'speed', 'recorded_at']
         read_only_fields = ['id', 'driver']
+
+class FiniteFloatField(serializers.FloatField):
+    """FloatField accepts 'nan' and 'inf', which min/max checks don't reliably reject."""
+    def to_internal_value(self, data):
+        value = super().to_internal_value(data)
+        if not math.isfinite(value):
+            self.fail('invalid')
+        return value
+
+class LocationPingSerializer(serializers.Serializer):
+    latitude = FiniteFloatField(min_value=-90, max_value=90)
+    longitude = FiniteFloatField(min_value=-180, max_value=180)
+    accuracy = FiniteFloatField(required=False, allow_null=True)
+    speed = FiniteFloatField(required=False, allow_null=True)
+    # Plain text: a bad time falls back to now, so one bad value doesn't lose a batch of offline pings
+    recorded_at = serializers.CharField(required=False, allow_null=True, allow_blank=True)
+
+class DeliveredQuantitySerializer(serializers.Serializer):
+    product_id = serializers.IntegerField()
+    delivered_quantity = serializers.IntegerField(min_value=0, default=0)
+    discrepancy_notes = serializers.CharField(required=False, allow_blank=True, default='')
 
 class DeliveryStatusHistorySerializer(serializers.ModelSerializer):
     changed_by_name = serializers.CharField(source='changed_by.username', read_only=True)
@@ -75,7 +97,8 @@ class DeliveryPartnerSerializer(serializers.ModelSerializer):
             'number_plate', 'location', 'status', 'is_active', 'avatar_url',
             'active_deliveries_count', 'created_at',
         ]
-        read_only_fields = ['id', 'active_deliveries_count', 'created_at']
+        # `user` is the login account: the server links it, requests must never change it
+        read_only_fields = ['id', 'user', 'active_deliveries_count', 'created_at']
 
     def get_active_deliveries_count(self, obj):
         if obj.user:

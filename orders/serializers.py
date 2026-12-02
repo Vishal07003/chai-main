@@ -10,6 +10,22 @@ from .models import (
 )
 from products.models import Product
 from products.serializers import ProductSerializer
+from accounts.models import trusted_user_for_phone
+from accounts.permissions import is_owner
+
+
+def schedule_item_price(user, schedule, row, product, agreed_prices):
+    """
+    Unit price for a schedule line. Only the owner may choose it. For anyone else the already agreed
+    price is kept, and a newly added product uses the customer's price list.
+    """
+    if is_owner(user):
+        return row.get('unit_price') or product.price or Decimal('0.00')
+    if product.id in agreed_prices:
+        return agreed_prices[product.id]
+    from billing.invoicing_service import InvoicingService
+    return InvoicingService.resolve_item_unit_price(schedule.customer_profile, product, row['quantity'])
+
 
 class OrderItemReadSerializer(serializers.ModelSerializer):
     product_details = ProductSerializer(source='product', read_only=True)
@@ -49,7 +65,7 @@ class OrderItemReadSerializer(serializers.ModelSerializer):
 class OrderItemWriteSerializer(serializers.Serializer):
     product_id = serializers.IntegerField()
     quantity = serializers.IntegerField(min_value=1)
-    requested_price = serializers.DecimalField(max_digits=10, decimal_places=2, required=False)
+    requested_price = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, min_value=Decimal('0'))
     discount_reason = serializers.CharField(required=False, allow_blank=True)
 
 class OrderSerializer(serializers.ModelSerializer):
@@ -173,6 +189,9 @@ class OrderEditSerializer(serializers.ModelSerializer):
                 setattr(instance, attr, val)
 
             if items_data is not None:
+                # Only the owner may set prices; anyone else keeps the prices already agreed on the order
+                user_is_owner = is_owner(self.context['request'].user)
+                agreed_prices = {} if user_is_owner else dict(instance.items.values_list('product_id', 'price'))
                 instance.items.all().delete()
 
                 product_ids = [item['product_id'] for item in items_data]
@@ -185,7 +204,7 @@ class OrderEditSerializer(serializers.ModelSerializer):
                 for item_data in items_data:
                     pid = item_data['product_id']
                     qty = item_data['quantity']
-                    req_price = item_data.get('requested_price')
+                    req_price = item_data.get('requested_price') if user_is_owner else agreed_prices.get(pid)
 
                     if pid not in products:
                         raise serializers.ValidationError({'items': f"Product ID {pid} does not exist."})
@@ -244,6 +263,16 @@ class OrderCreateSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({
                     'customer_id': "A registered customer must be selected to create an order."
                 })
+        else:
+            # A customer account orders only for itself. Accepting these would bill someone else
+            # and show their name, phone and address.
+            for field in ('customer_id', 'company_id', 'delivery_partner_id'):
+                if attrs.get(field):
+                    raise serializers.ValidationError({field: "Only the business can set this."})
+            # Their own record gives them their agreed prices and puts the order on their monthly bill
+            record = getattr(user, 'customer_record', None)
+            if record:
+                customer_id = attrs['customer_id'] = record.id
 
         # If placed by Delivery Partner, enforce that delivery_partner_id is their own profile
         if is_delivery:
@@ -443,7 +472,7 @@ class RecurringOrderItemSerializer(serializers.ModelSerializer):
 class RecurringOrderItemWriteSerializer(serializers.Serializer):
     product_id = serializers.IntegerField()
     quantity = serializers.IntegerField(min_value=1)
-    unit_price = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, allow_null=True)
+    unit_price = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, allow_null=True, min_value=Decimal('0'))
 
 
 class GlobalRecurringNotificationSettingSerializer(serializers.ModelSerializer):
@@ -636,12 +665,8 @@ class RecurringOrderCreateUpdateSerializer(serializers.ModelSerializer):
                 customer_profile = Customer.objects.get(id=customer_id)
             except Customer.DoesNotExist:
                 raise serializers.ValidationError({'customer_id': 'Customer does not exist.'})
-            # Link to customer's user account if present, else owner
-            from accounts.models import UserProfile
-            if customer_profile.phone:
-                p_user = UserProfile.objects.filter(phone=customer_profile.phone).first()
-                if p_user:
-                    target_user = p_user.user
+            # Link to customer's user account if its phone is proven, else owner
+            target_user = trusted_user_for_phone(customer_profile.phone) or request_user
 
         delivery_partner = None
         if partner_id:
@@ -709,17 +734,9 @@ class RecurringOrderCreateUpdateSerializer(serializers.ModelSerializer):
                     cust_obj = Customer.objects.get(id=customer_id)
                     instance.customer_profile = cust_obj
                     instance.company = cust_obj.company
-                    # Link to customer's user account if present, otherwise preserve existing or fallback to request user
-                    from accounts.models import UserProfile
-                    p_user = None
-                    if cust_obj.phone:
-                        p_user = UserProfile.objects.filter(phone=cust_obj.phone).first()
-                    if p_user and p_user.user:
-                        instance.customer = p_user.user
-                    elif not instance.customer_id:
-                        request_user = self.context.get('request').user if self.context.get('request') else None
-                        if request_user and request_user.is_authenticated:
-                            instance.customer = request_user
+                    # Link to customer's user account if its phone is proven, else owner. Never keep the
+                    # previous account: it could belong to a different customer.
+                    instance.customer = trusted_user_for_phone(cust_obj.phone) or self.context['request'].user
                 except Customer.DoesNotExist:
                     raise serializers.ValidationError({'customer_id': 'Customer does not exist.'})
 
@@ -769,7 +786,8 @@ class DailyDeliveryScheduleSlotWriteSerializer(serializers.Serializer):
     delivery_time = serializers.TimeField()
     product_id = serializers.IntegerField()
     quantity = serializers.IntegerField(min_value=1)
-    unit_price = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, default=Decimal('0.00'))
+    unit_price = serializers.DecimalField(
+        max_digits=10, decimal_places=2, required=False, allow_null=True, default=Decimal('0.00'), min_value=Decimal('0'))
 
 
 class DailyDeliveryScheduleItemSerializer(serializers.ModelSerializer):
@@ -784,7 +802,8 @@ class DailyDeliveryScheduleItemSerializer(serializers.ModelSerializer):
 class DailyDeliveryScheduleItemWriteSerializer(serializers.Serializer):
     product_id = serializers.IntegerField()
     quantity = serializers.IntegerField(min_value=1)
-    unit_price = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, default=Decimal('0.00'))
+    unit_price = serializers.DecimalField(
+        max_digits=10, decimal_places=2, required=False, allow_null=True, default=Decimal('0.00'), min_value=Decimal('0'))
 
 
 class ScheduleCancellationExceptionSerializer(serializers.ModelSerializer):
@@ -886,12 +905,7 @@ class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
         customer = self.context['validated_customer']
         partner = self.context['validated_partner']
 
-        target_user = self.context['request'].user
-        if customer.phone:
-            from accounts.models import UserProfile
-            p_user = UserProfile.objects.filter(phone=customer.phone).first()
-            if p_user and p_user.user:
-                target_user = p_user.user
+        target_user = trusted_user_for_phone(customer.phone) or self.context['request'].user
 
         address = validated_data.pop('delivery_address', None) or customer.address or ''
 
@@ -949,13 +963,7 @@ class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
         if 'validated_customer' in self.context:
             customer = self.context['validated_customer']
             instance.customer_profile = customer
-            target_user = self.context['request'].user
-            if customer.phone:
-                from accounts.models import UserProfile
-                p_user = UserProfile.objects.filter(phone=customer.phone).first()
-                if p_user and p_user.user:
-                    target_user = p_user.user
-            instance.customer_user = target_user
+            instance.customer_user = trusted_user_for_phone(customer.phone) or self.context['request'].user
 
         if partner_id and 'validated_partner' in self.context:
             instance.delivery_partner = self.context['validated_partner']
@@ -965,7 +973,9 @@ class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
                 setattr(instance, attr, val)
             instance.save()
 
+            user = self.context['request'].user
             if items_data is not None:
+                agreed_prices = dict(instance.items.values_list('product_id', 'unit_price'))
                 instance.items.all().delete()
                 product_ids = [it['product_id'] for it in items_data]
                 products = {p.id: p for p in Product.objects.filter(id__in=product_ids)}
@@ -974,7 +984,7 @@ class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
                     if pid not in products:
                         raise serializers.ValidationError({'items': f"Product {pid} does not exist."})
                     prod = products[pid]
-                    uprice = it.get('unit_price') or prod.price or Decimal('0.00')
+                    uprice = schedule_item_price(user, instance, it, prod, agreed_prices)
                     DailyDeliveryScheduleItem.objects.create(
                         schedule=instance,
                         product=prod,
@@ -983,6 +993,7 @@ class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
                     )
 
             if slots_data is not None:
+                agreed_prices = dict(instance.slots.values_list('product_id', 'unit_price'))
                 instance.slots.all().delete()
                 slot_product_ids = [s['product_id'] for s in slots_data]
                 products = {p.id: p for p in Product.objects.filter(id__in=slot_product_ids)}
@@ -991,7 +1002,7 @@ class DailyDeliveryScheduleWriteSerializer(serializers.ModelSerializer):
                     if pid not in products:
                         raise serializers.ValidationError({'slots': f"Product {pid} does not exist."})
                     prod = products[pid]
-                    uprice = s.get('unit_price') or prod.price or Decimal('0.00')
+                    uprice = schedule_item_price(user, instance, s, prod, agreed_prices)
                     DailyDeliveryScheduleSlot.objects.create(
                         schedule=instance,
                         delivery_time=s['delivery_time'],

@@ -13,56 +13,15 @@ class AccountsTests(TestCase):
         self.customer_user = User.objects.create_user(username='regularcustomer', password='Password123!')
         self.customer_profile = UserProfile.objects.create(user=self.customer_user, phone='8888888888', role='customer')
 
-    def test_register_user_success(self):
-        data = {
-            'username': 'newcustomer',
-            'password': 'StrongPassword123!',
-            'email': 'customer@example.com',
-            'phone': '9876543211',
-            'address': 'Chai Street 123'
-        }
-        res = self.client.post('/api/v1/accounts/register/', data, format='json')
-        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
-        self.assertIn('tokens', res.data)
-        self.assertIn('access', res.data['tokens'])
-        self.assertEqual(res.data['user']['username'], 'newcustomer')
-        self.assertEqual(res.data['user']['profile']['role'], 'customer')
-
-    def test_registration_ignores_or_rejects_owner_role_escalation(self):
-        """Security: public registration must strictly create customer accounts even if role=owner is passed."""
-        data = {
-            'username': 'hacker',
-            'password': 'StrongPassword123!',
-            'email': 'hacker@example.com',
-            'phone': '9999999999',
-            'role': 'owner'  # Malicious attempt to escalate to owner
-        }
-        res = self.client.post('/api/v1/accounts/register/', data, format='json')
-        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
-        user = User.objects.get(username='hacker')
-        self.assertEqual(user.profile.role, 'customer')
-
-    def test_registration_ignores_or_rejects_delivery_role_escalation(self):
-        """Security: public registration must strictly create customer accounts even if role=delivery is passed."""
-        data = {
-            'username': 'fake_driver',
-            'password': 'StrongPassword123!',
-            'phone': '9999999998',
-            'role': 'delivery'
-        }
-        res = self.client.post('/api/v1/accounts/register/', data, format='json')
-        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
-        user = User.objects.get(username='fake_driver')
-        self.assertEqual(user.profile.role, 'customer')
-
-    def test_register_duplicate_phone_fails(self):
-        data = {
-            'username': 'anotheruser',
-            'password': 'StrongPassword123!',
-            'phone': '9876543210'  # already exists
-        }
-        res = self.client.post('/api/v1/accounts/register/', data, format='json')
-        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+    def test_public_sign_up_is_removed(self):
+        """Security: only the owner creates accounts, whatever role or phone is sent."""
+        before = User.objects.count()
+        for extra in ({}, {'role': 'owner'}, {'role': 'delivery'}, {'phone': '9876543210'}):
+            res = self.client.post('/api/v1/accounts/register/', {
+                'username': 'hacker', 'password': 'StrongPassword123!', 'phone': '9999999999', **extra
+            }, format='json')
+            self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(User.objects.count(), before)
 
     def test_login_jwt_token(self):
         res = self.client.post('/api/v1/auth/token/', {'username': 'testowner', 'password': 'Password123!'}, format='json')
@@ -111,23 +70,20 @@ class AccountsTests(TestCase):
         self.assertEqual(verify_res.data['user']['username'], 'testowner')
         self.assertEqual(verify_res.data['user']['profile']['role'], 'owner')
 
-    def test_otp_send_and_verify_new_user_gets_customer_role(self):
-        """Public OTP registration creates a customer account and prevents owner escalation."""
-        # 1. Send OTP to new mobile
+    def test_otp_never_creates_an_account(self):
+        """An unregistered number gets no SMS, and even a valid code does not create an account."""
+        from accounts.otp_service import OtpProviderService
+        before = User.objects.count()
         send_res = self.client.post('/api/v1/accounts/otp/send/', {'phone': '9123456789'}, format='json')
-        self.assertEqual(send_res.status_code, status.HTTP_200_OK)
-        self.assertFalse(send_res.data['user_exists'])
-        session_id = send_res.data['session_id']
+        self.assertEqual(send_res.status_code, status.HTTP_404_NOT_FOUND)
 
-        # 2. Verify OTP
+        session_id = OtpProviderService.send_otp('9123456789')['session_id']
         verify_res = self.client.post('/api/v1/accounts/otp/verify/', {
-            'phone': '9123456789',
-            'session_id': session_id,
-            'otp': '123456',
+            'phone': '9123456789', 'session_id': session_id, 'otp': '123456',
         }, format='json')
-        self.assertEqual(verify_res.status_code, status.HTTP_200_OK)
-        self.assertIn('tokens', verify_res.data)
-        self.assertEqual(verify_res.data['user']['profile']['role'], 'customer')
+        self.assertEqual(verify_res.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertNotIn('tokens', verify_res.data)
+        self.assertEqual(User.objects.count(), before)
 
     def test_otp_verify_invalid_code_fails(self):
         send_res = self.client.post('/api/v1/accounts/otp/send/', {'phone': '9876543210'}, format='json')

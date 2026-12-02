@@ -1,0 +1,29 @@
+# Run with: docker compose up -d --build
+# Everything that must be kept (database, photos, backups) is in ./data, outside the containers.
+x-app: &app
+  build: .
+  image: basant-pos
+  restart: unless-stopped
+  user: "${APP_USER:-1000:1000}"   # must own ./data
+  env_file: .env
+  environment:
+    DATA_DIR: /data
+    NUM_PROXIES: "1"
+    FIREBASE_CREDENTIALS_PATH: /data/firebase-service-account.json
+  volumes: ["./data:/data"]
+  logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+
+services:
+  web:
+    <<: *app
+    ports: ["${BIND:-127.0.0.1:8002}:8000"]   # only the reverse proxy may reach this, never the internet
+    healthcheck:
+      test: ["CMD", "python", "deploy/healthcheck.py"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+  jobs:
+    <<: *app
+    command: ["sh", "deploy/jobs.sh"]
+    depends_on: {web: {condition: service_healthy}}   # web has finished the migrations

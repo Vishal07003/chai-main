@@ -8,3 +8,4 @@ staticfiles/
 .env
 *firebase*.json
 service-account*.json
+data/

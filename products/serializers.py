@@ -1,5 +1,6 @@
 from rest_framework import serializers
 from decimal import Decimal
+from accounts.permissions import is_owner
 from .models import Category, Product
 
 class CategorySerializer(serializers.ModelSerializer):
@@ -16,6 +17,14 @@ class ProductSerializer(serializers.ModelSerializer):
             'id', 'name', 'name_hi', 'category', 'category_name', 'price', 'cost_price',
             'unit', 'description', 'image_url', 'is_available', 'created_at'
         ]
+
+    def to_representation(self, instance):
+        # The product list is public, but what the business pays for an item is for the owner only
+        data = super().to_representation(instance)
+        request = self.context.get('request')
+        if not (request and is_owner(request.user)):
+            data.pop('cost_price', None)
+        return data
 
     def validate_price(self, value):
         if value is not None and value < Decimal('0.00'):
